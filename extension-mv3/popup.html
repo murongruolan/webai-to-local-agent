@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 356px; background: #14171e; color: #eceff4; font: 12.5px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif; padding: 13px; }
+  .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .title { font-weight: 600; font-size: 13.5px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #262932; color: #9ba5b7; }
+  .pill.on { background: rgba(52,211,153,.15); color: #34d399; }
+  .pill.err { background: rgba(248,113,113,.15); color: #f87171; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .stat { background: #1b202c; border: 1px solid #2a3140; border-radius: 8px; padding: 7px 10px; }
+  .stat .k { font-size: 11px; color: #6c7689; }
+  .stat .v { font-size: 13px; font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qbar { background: #1b202c; border: 1px solid #2a3140; border-radius: 7px; padding: 6px 10px; margin-bottom: 10px; font-size: 11.5px; color: #9ba5b7; display: flex; justify-content: space-between; }
+  .btns { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
+  button { cursor: pointer; font: 12px "Segoe UI","Microsoft YaHei UI",sans-serif; padding: 7px 10px; border-radius: 7px; border: 1px solid #2a3140; background: #222837; color: #eceff4; text-align: center; }
+  button:hover { background: #2b3245; }
+  button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+  button.primary:hover { background: #2563eb; }
+  button.amber { background: rgba(251,191,36,.14); border-color: rgba(251,191,36,.35); color: #fbbf24; display: none; }
+  button.master { background: rgba(59,130,246,.16); border-color: rgba(59,130,246,.42); color: #93c5fd; display: none; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .lock-box { background: #1b202c; border: 1px solid #2a3140; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .lock-meta { font-size: 11px; color: #9ba5b7; display: flex; justify-content: space-between; gap: 6px; }
+  .lock-meta b { color: #eceff4; font-weight: 600; }
+  input[type="text"] { width: 100%; background: #0e1118; color: #eceff4; border: 1px solid #2a3140; border-radius: 6px; padding: 5px 8px; font: 12px Consolas, monospace; outline: none; }
+  input[type="text"]:focus { border-color: #3b82f6; }
+  .logs { background: #0e1118; border: 1px solid #2a3140; border-radius: 7px; padding: 7px 9px; font: 11px/1.55 Consolas, monospace; color: #9ba5b7; max-height: 110px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <span class="title">WebAI 桥接扩展</span>
+    <span id="ws-pill" class="pill">未连接</span>
+  </div>
+
+  <div class="grid">
+    <div class="stat"><div class="k">桥接状态</div><div class="v" id="st-bridge">-</div></div>
+    <div class="stat"><div class="k">主控身份</div><div class="v" id="st-role">-</div></div>
+    <div class="stat"><div class="k">本地目标</div><div class="v" id="st-target">-</div></div>
+    <div class="stat"><div class="k">绑定标签页</div><div class="v" id="st-tab">-</div></div>
+  </div>
+
+  <div class="qbar">
+    <span>入栈待处理: <b id="st-in" style="color:#eceff4">-</b></span>
+    <span>出栈待发 / 死信: <b id="st-out" style="color:#eceff4">-</b></span>
+  </div>
+
+  <div class="btns">
+    <button id="btn-toggle" class="primary">切换桥接开关</button>
+    <button id="btn-master" class="master">设本浏览器为主控</button>
+    <button id="btn-circuit" class="amber">解除熔断并继续</button>
+    <div class="row2">
+      <button id="btn-bind">绑定当前标签</button>
+      <button id="btn-forward">转发最新回复</button>
+    </div>
+  </div>
+
+  <div class="lock-box">
+    <div class="lock-meta">
+      <span>当前会话: <b id="cur-sid">-</b></span>
+      <span>已锁定: <b id="lock-sid">未锁定</b></span>
+    </div>
+    <input type="text" id="lock-input" placeholder="输入或粘贴 Web 会话 ID">
+    <div class="row3">
+      <button id="btn-lock-cur" class="primary">锁定当前</button>
+      <button id="btn-lock-apply">锁定输入</button>
+      <button id="btn-lock-clear">解除锁定</button>
+    </div>
+  </div>
+
+  <div class="logs" id="logs">加载中…</div>
+  <script src="popup.js"></script>
+</body>
+</html>

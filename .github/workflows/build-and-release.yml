@@ -1,0 +1,121 @@
+# 构建与发布（参考零 Actions 存储占用原则：不上传 artifact、不做模块缓存，产物仅挂 Release 附件）
+#
+# - 推送到 main：运行全量测试与 Windows GUI 编译校验，不产生附件
+# - 推送 v* 标签：校验 + 构建 dist/webAi-bridge.exe 与 dist/extension-mv3.zip + 自动创建 GitHub Release
+#   （优先使用附注标签 annotated tag 的描述作为 Release 正文）
+# - 支持在 Actions 页面手动触发 workflow_dispatch 进行试跑
+name: 构建与发布
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码（完整历史，用于读取标签说明与变更日志）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Go（版本取自 go.mod）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 确定版本号
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF.Substring('refs/tags/v'.Length)
+            "is_release=true" >> $env:GITHUB_OUTPUT
+          } else {
+            $v = (Get-Content VERSION -Raw).Trim()
+            if (-not $v) { $v = "0.0.0-dev.$($env:GITHUB_SHA.Substring(0,7))" }
+            "is_release=false" >> $env:GITHUB_OUTPUT
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "构建版本：$v"
+
+      - name: 校验浏览器扩展脚本语法与 manifest
+        shell: pwsh
+        run: |
+          foreach ($f in @('content.js', 'background.js', 'page_hook.js', 'popup.js')) {
+            node --check "extension-mv3/$f"
+            if ($LASTEXITCODE -ne 0) { throw "JS syntax check failed: $f" }
+          }
+          $null = Get-Content -Raw 'extension-mv3/manifest.json' | ConvertFrom-Json
+          Write-Host "extension-mv3 语法校验通过"
+
+      - name: 运行 Go 单元测试
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          gcc --version
+          go test -count=1 -v ./...
+
+      - name: 编译 Windows GUI 可执行文件与打包扩展
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          Set-Content -Path VERSION -Value $v -NoNewline -Encoding utf8
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -ldflags="-s -w -H windowsgui" -o dist/webAi-bridge.exe .
+          if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+          if (-not (Test-Path dist/webAi-bridge.exe)) { throw "缺少产物 dist/webAi-bridge.exe" }
+          $mb = [math]::Round((Get-Item dist/webAi-bridge.exe).Length / 1MB, 1)
+          Write-Host "dist/webAi-bridge.exe  $mb MB"
+
+          Compress-Archive -Path extension-mv3 -DestinationPath dist/extension-mv3.zip -Force
+          if (-not (Test-Path dist/extension-mv3.zip)) { throw "缺少产物 dist/extension-mv3.zip" }
+          $kb = [math]::Round((Get-Item dist/extension-mv3.zip).Length / 1KB, 1)
+          Write-Host "dist/extension-mv3.zip  $kb KB"
+
+          $hashes = @(
+            Get-FileHash -Algorithm SHA256 dist/webAi-bridge.exe, dist/extension-mv3.zip |
+              ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }
+          )
+          $hashes -join "`n" | Set-Content dist/SHA256SUMS.txt -Encoding utf8
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: 发布 GitHub Release（仅 v* 标签）
+        if: steps.ver.outputs.is_release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+          $tagMsg = ((git tag -l --format='%(contents)' $tag) -join "`n").Trim()
+          if ($tagMsg) {
+            $body = $tagMsg
+          } else {
+            $body = "WebAi_to_LocalAgent $tag`n`n下载 ``webAi-bridge.exe`` 直接运行；浏览器扩展解压 ``extension-mv3.zip`` 并在 Chrome / Edge 扩展管理页加载即可。"
+          }
+          $prev = (git describe --tags --abbrev=0 "$tag^" 2>$null)
+          if ($LASTEXITCODE -eq 0 -and $prev) {
+            $lines = @(git log --no-merges --pretty='- %s' "$prev..$tag")
+            if ($lines.Count -gt 0) {
+              $body = "$body`n`n<details><summary>自 $prev 以来的提交记录（$($lines.Count) 条）</summary>`n`n" +
+                      ($lines -join "`n") + "`n`n</details>"
+            }
+          }
+          $body | Set-Content release-notes.md -Encoding utf8
+          gh release create $tag --title "WebAi_to_LocalAgent $tag" --notes-file release-notes.md `
+            dist/webAi-bridge.exe dist/extension-mv3.zip dist/SHA256SUMS.txt
+          Write-Host "已发布 Release：$tag"

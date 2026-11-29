@@ -1,0 +1,30 @@
+# Compiled binaries & dist artifacts (keep dist directory placeholder only)
+*.exe
+*.dll
+*.so
+*.dylib
+gemini-bridge
+webAi-bridge
+dist/*
+!dist/.gitkeep
+
+# Runtime bridge data (keep directory placeholder only)
+bridge/*
+!bridge/.gitkeep
+
+# Local documentation (keep README screenshots, ignore internal markdown notes)
+doc/*.md
+
+# Temp / backup / log files
+*.tmp
+*.bak
+*.log
+*.swp
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.workbuddy/
