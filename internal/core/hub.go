@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -93,10 +94,21 @@ func extractSessionID(rawURL string) string {
 	if err != nil {
 		return ""
 	}
+	host := strings.ToLower(u.Hostname())
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) == 1 && parts[0] == "" {
 		return ""
 	}
+	// ChatGPT: /c/<id>, /g/<slug>/c/<id>, /gpts/.../c/<id>
+	if strings.HasSuffix(host, "chatgpt.com") || strings.HasSuffix(host, "chat.openai.com") {
+		for i := 0; i+1 < len(parts); i++ {
+			if parts[i] == "c" && parts[i+1] != "" {
+				return parts[i+1]
+			}
+		}
+		return ""
+	}
+	// Gemini: /app/<id>, /u/<n>/app/<id>, /gem/<gid>/<id>
 	if len(parts) >= 2 && parts[0] == "u" {
 		parts = parts[2:]
 	}
@@ -325,6 +337,31 @@ func (h *Hub) EnqueueAdapterReplyWithAttachments(source, text string, attachment
 	h.BroadcastQueueUpdate()
 	h.TriggerOutbound()
 	return m, false
+}
+
+// RecordLocalTestReply saves a reply produced during a paused-bridge local test directly into
+// the desktop conversation timeline (as already acked) so it never leaks to Web Gemini later.
+func (h *Hub) RecordLocalTestReply(source, text string, attachments []AdapterAttachment) *Message {
+	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
+		return nil
+	}
+	id := h.store.ReserveID()
+	var saved []string
+	if len(attachments) > 0 {
+		saved, _ = saveOutboxAttachments(filepath.Join(h.store.root, "outbox", id), attachments, true, h.logger)
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" && len(saved) == 0 {
+		return nil
+	}
+	if trimmed == "" {
+		text = "（请查收附件）"
+	}
+	m := h.store.RecordLocalOutboundReply(id, source, text, saved)
+	h.logger.Logf("local-test reply captured -> chat: %s (source=%s, len=%d, files=%d)", m.ID, source, len(text), len(saved))
+	h.BroadcastState()
+	h.BroadcastQueueUpdate()
+	return m
 }
 
 func (h *Hub) TriggerOutbound() {
@@ -618,6 +655,16 @@ func (h *Hub) BroadcastQueueUpdate() {
 	h.notifyUI()
 }
 
+// CancelOutbound notifies connected browser extensions to abort any matching (or all, if id=="")
+// in-flight outbound message that is waiting for page hydration or model generation to finish.
+func (h *Hub) CancelOutbound(id string) {
+	h.broadcastExtensions(WSFrame{
+		Type:      "cancel_outbound",
+		ID:        strings.TrimSpace(id),
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
 func (h *Hub) AdminSnapshot() map[string]any {
 	snap := h.StatusSnapshot()
 	snap["inbox"] = h.store.ListInbound()
@@ -806,6 +853,41 @@ func (h *Hub) SendLocalWithFiles(text string, localPaths []string, ackLatestInbo
 	return h.EnqueueOutbound(id, "desktop-workbench", trimmed, saved), nil
 }
 
+// SendLocalToAgent queues a message (+ optional local files) authored in the desktop workbench
+// directly to the currently active local Agent adapter (e.g. trae_cn / doubao_work / file_queue).
+func (h *Hub) SendLocalToAgent(text string, localPaths []string) (*Message, error) {
+	files := make(map[string][]byte, len(localPaths))
+	used := make(map[string]int)
+	for _, srcPath := range localPaths {
+		raw, err := os.ReadFile(srcPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", srcPath, err)
+		}
+		safe := SafeName(filepath.Base(srcPath))
+		if n := used[safe]; n > 0 {
+			ext := filepath.Ext(safe)
+			stem := strings.TrimSuffix(safe, ext)
+			safe = fmt.Sprintf("%s_%d%s", stem, n+1, ext)
+		}
+		used[safe]++
+		files[safe] = raw
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" && len(files) == 0 {
+		return nil, fmt.Errorf("消息与附件均为空")
+	}
+	if trimmed == "" {
+		trimmed = "（请查收附件）"
+	}
+	h.store.ResetGuardrailCounters()
+	m := h.store.EnqueueManualInbound("desktop-workbench", trimmed, files)
+	h.logger.Logf("manual inbound queued -> %s: %s (files=%d chars=%d)", m.Target, m.ID, len(m.Files), len([]rune(m.Text)))
+	h.TriggerInbound()
+	h.BroadcastState()
+	h.BroadcastQueueUpdate()
+	return m, nil
+}
+
 // HandleExtensionFrame handles an incoming WebSocket message from the MV3 extension.
 func (h *Hub) HandleExtensionFrame(client *wsClient, raw []byte) {
 	var f WSFrame
@@ -908,6 +990,7 @@ func (h *Hub) HandleExtensionFrame(client *wsClient, raw []byte) {
 				n := h.store.DiscardPendingOutbound("")
 				if n > 0 {
 					h.logger.Logf("discard-pending cleared=%d on enable", n)
+					h.CancelOutbound("")
 				}
 			}
 			h.BroadcastState()
@@ -1025,9 +1108,6 @@ func (h *Hub) inboundLoop() {
 
 func (h *Hub) dispatchPendingInbound() {
 	st := h.store.State()
-	if !st.Bridging || st.CircuitBroken {
-		return
-	}
 	h.mu.RLock()
 	adapter := h.adapters[st.ActiveTarget]
 	h.mu.RUnlock()
@@ -1050,6 +1130,11 @@ func (h *Hub) dispatchPendingInbound() {
 		err := adapter.Dispatch(ctx, &wireMsg)
 		cancel()
 		if err != nil {
+			if errors.Is(err, ErrAdapterHold) {
+				h.store.HoldInbound(msg.ID, err.Error())
+				h.BroadcastQueueUpdate()
+				return
+			}
 			h.logger.Logf("adapter %s dispatch failed for %s: %v", adapter.Name(), msg.ID, err)
 			h.store.AckInbound(msg.ID, false, err.Error(), false)
 			h.BroadcastQueueUpdate()

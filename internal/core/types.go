@@ -1,5 +1,11 @@
 package core
 
+import "errors"
+
+// ErrAdapterHold is returned by an AgentAdapter when delivery should remain queued
+// without consuming retry attempts (for example, waiting for a locked session or user draft).
+var ErrAdapterHold = errors.New("adapter hold")
+
 const (
 	ListenAddr      = "127.0.0.1:8765"
 	DefaultDataRoot = `F:\WebAi_to_LocalAgent\bridge`
@@ -101,11 +107,15 @@ type BridgeState struct {
 	ActiveTarget         string  `json:"active_target"`
 	LockedSessionID      string  `json:"locked_session_id,omitempty"`
 	LockedAgentSessionID string  `json:"locked_agent_session_id,omitempty"`
+	LockedAgentTarget    string  `json:"locked_agent_target,omitempty"`
 	PreferredClientID    string  `json:"preferred_client_id,omitempty"`
 	DoubaoExePath        string   `json:"doubao_exe_path,omitempty"`
 	DoubaoUserDataPath   string   `json:"doubao_user_data_path,omitempty"`
 	DoubaoBridgeDataPath string   `json:"doubao_bridge_data_path,omitempty"`
 	DoubaoCDPPort        int      `json:"doubao_cdp_port,omitempty"`
+	TraeExePath          string   `json:"trae_exe_path,omitempty"`
+	TraeCDPPort          int      `json:"trae_cdp_port,omitempty"`
+	TraeAutoSwitch       bool     `json:"trae_auto_switch,omitempty"`
 
 	CustomStopCommand       string   `json:"custom_stop_command,omitempty"`
 	ReminderDisabled        bool     `json:"reminder_disabled,omitempty"`

@@ -207,6 +207,82 @@ func CreateDoubaoShortcut(exePath, bridgeDir string, port int) (string, error) {
 	return lnkPath, nil
 }
 
+func DetectTraePaths() string {
+	localApp := os.Getenv("LOCALAPPDATA")
+	pf := os.Getenv("ProgramFiles")
+	exeCandidates := []string{
+		`E:\Programs\Trae CN\Trae CN.exe`,
+		`D:\Programs\Trae CN\Trae CN.exe`,
+		`C:\Programs\Trae CN\Trae CN.exe`,
+	}
+	if localApp != "" {
+		exeCandidates = append(exeCandidates,
+			filepath.Join(localApp, "Programs", "Trae CN", "Trae CN.exe"),
+			filepath.Join(localApp, "Trae CN", "Trae CN.exe"),
+		)
+	}
+	if pf != "" {
+		exeCandidates = append(exeCandidates, filepath.Join(pf, "Trae CN", "Trae CN.exe"))
+	}
+	for _, c := range exeCandidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			return c
+		}
+	}
+	return `E:\Programs\Trae CN\Trae CN.exe`
+}
+
+func LaunchTraeCDP(exePath string, port int) error {
+	exePath = strings.TrimSpace(exePath)
+	if port <= 0 {
+		port = 9224
+	}
+	if fi, err := os.Stat(exePath); err != nil || fi.IsDir() {
+		return fmt.Errorf("未找到 Trae CN.exe: %s", exePath)
+	}
+	if IsPortListening(fmt.Sprintf("127.0.0.1:%d", port)) {
+		return fmt.Errorf("端口 %d 已在运行中，无需重复启动", port)
+	}
+	cmd := exec.Command(
+		exePath,
+		fmt.Sprintf("--remote-debugging-port=%d", port),
+		"--remote-allow-origins=*",
+	)
+	cmd.Dir = filepath.Dir(exePath)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func CreateTraeShortcut(exePath string, port int) (string, error) {
+	exePath = strings.TrimSpace(exePath)
+	if port <= 0 {
+		port = 9224
+	}
+	if exePath == "" {
+		return "", errors.New("请先填写 Trae CN.exe 路径")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	lnkPath := filepath.Join(home, "Desktop", "Trae CN(桥接模式).lnk")
+	args := fmt.Sprintf(`--remote-debugging-port=%d --remote-allow-origins=*`, port)
+	escPS := func(s string) string { return strings.ReplaceAll(s, `'`, `''`) }
+	ps := fmt.Sprintf(
+		`$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.Arguments = '%s'; $s.WorkingDirectory = '%s'; $s.IconLocation = '%s,0'; $s.Save()`,
+		escPS(lnkPath), escPS(exePath), escPS(args), escPS(filepath.Dir(exePath)), escPS(exePath),
+	)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("生成快捷方式失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return lnkPath, nil
+}
+
 func OpenFolderInExplorer(dir string) {
 	if strings.TrimSpace(dir) == "" {
 		return

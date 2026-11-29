@@ -380,6 +380,9 @@ func SetupRoutes(hub *Hub, store *Store, logger *Logger) *http.ServeMux {
 		cursor := r.URL.Query().Get("cursor")
 		discarded := store.DiscardPendingOutbound(cursor)
 		logger.Logf("discard-pending cursor=%q cleared=%d", cursor, discarded)
+		if discarded > 0 {
+			hub.CancelOutbound("")
+		}
 		hub.BroadcastState()
 		hub.BroadcastQueueUpdate()
 		writeJSON(w, 200, map[string]any{"ok": true, "discarded": discarded})
@@ -439,6 +442,9 @@ func SetupRoutes(hub *Hub, store *Store, logger *Logger) *http.ServeMux {
 			return
 		}
 		logger.Logf("message discarded: %s/%s", p.Direction, p.ID)
+		if p.Direction == DirOutbound {
+			hub.CancelOutbound(p.ID)
+		}
 		hub.BroadcastState()
 		hub.BroadcastQueueUpdate()
 		writeJSON(w, 200, map[string]any{"ok": true, "message": m})

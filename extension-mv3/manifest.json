@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Gemini ↔ LocalAgent Bridge",
-  "version": "3.0.0",
-  "description": "将任意浏览器上的网页端 Gemini 与本地 Go 桥接中枢 (127.0.0.1:8765) 通过 WebSocket 实时连接，支持原生防休眠、单标签锁定与附件 paste 注入。",
+  "name": "WebAI ↔ LocalAgent Bridge",
+  "version": "3.1.0",
+  "description": "将浏览器中的网页端 AI（Gemini / ChatGPT）与本地 Go 桥接中枢 (127.0.0.1:8765) 通过 WebSocket 实时连接，支持防休眠、单会话锁定与附件双向收发。",
   "permissions": [
     "storage",
     "tabs",
@@ -18,6 +18,11 @@
     "https://*.gstatic.com/*",
     "https://*.ggpht.com/*",
     "https://*.google.com/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://*.oaiusercontent.com/*",
+    "https://*.oaistatic.com/*",
+    "https://*.openai.com/*",
     "http://127.0.0.1:8765/*",
     "http://localhost:8765/*"
   ],
@@ -28,7 +33,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Gemini ↔ LocalAgent Bridge v3",
+    "default_title": "WebAI ↔ LocalAgent Bridge v3",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -40,13 +45,21 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
       "js": ["page_hook.js"],
       "world": "MAIN",
       "run_at": "document_start"
     },
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }

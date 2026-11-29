@@ -5,7 +5,7 @@ function formatTargetLabel(hs) {
   if (!name) return "-";
   const list = Array.isArray(hs.adapters) ? hs.adapters : [];
   const ad = list.find((a) => a.name === name);
-  const shortName = name === "doubao_work" ? "豆包" : (name === "file_queue" ? "文件队列" : name);
+  const shortName = name === "doubao_work" ? "豆包" : (name === "trae_cn" ? "Trae CN" : (name === "file_queue" ? "文件队列" : name));
   const locked = hs.locked_agent_session_id ? " [锁]" : "";
   if (!ad) return shortName + locked;
   const st = ad.connected ? "在线" : "未连";
@@ -52,7 +52,7 @@ async function refresh() {
   const ad = (Array.isArray(hs.adapters) ? hs.adapters : []).find((a) => a.name === hs.active_target);
   tgtEl.style.color = !s.wsConnected ? "#9ba5b7" : (ad && ad.connected ? "#34d399" : "#fbbf24");
 
-  document.getElementById("st-tab").textContent = s.boundTabId ? `#${s.boundTabId}` : "未绑定";
+  document.getElementById("st-tab").textContent = s.boundTabId ? `${s.siteName || "WebAI"} #${s.boundTabId}` : "未绑定";
   document.getElementById("st-in").textContent = String(hs.inbox_pending ?? 0);
   document.getElementById("st-out").textContent = `${hs.outbox_pending ?? 0} / ${hs.outbox_dead ?? 0}`;
 
@@ -81,6 +81,14 @@ async function refresh() {
   }
   if (document.activeElement !== lockInput && !lockInput.dataset.dirty) {
     lockInput.value = lockedSid;
+  }
+
+  const curHub = s.bridgeHttpBase || "http://127.0.0.1:8765";
+  const curHubEl = document.getElementById("cur-hub");
+  const hubInput = document.getElementById("hub-input");
+  if (curHubEl) curHubEl.textContent = curHub;
+  if (hubInput && document.activeElement !== hubInput && !hubInput.dataset.dirty) {
+    hubInput.value = curHub;
   }
 
   const logsEl = document.getElementById("logs");
@@ -147,6 +155,35 @@ document.getElementById("btn-lock-clear").addEventListener("click", async () => 
   lockInputEl.value = "";
   await chrome.runtime.sendMessage({ type: "popup_set_locked_session", sessionId: "" });
   setTimeout(refresh, 150);
+});
+
+const advBox = document.getElementById("adv-box");
+const hubInputEl = document.getElementById("hub-input");
+hubInputEl.addEventListener("input", () => { hubInputEl.dataset.dirty = "1"; });
+
+document.getElementById("btn-adv").addEventListener("click", () => {
+  advBox.classList.toggle("open");
+});
+
+async function applyBridgeUrl(url) {
+  delete hubInputEl.dataset.dirty;
+  const res = await chrome.runtime.sendMessage({ type: "popup_set_bridge_url", url });
+  if (res && res.bridgeHttpBase) {
+    hubInputEl.value = res.bridgeHttpBase;
+  }
+  setTimeout(refresh, 400);
+}
+
+document.getElementById("btn-hub-ip").addEventListener("click", () => {
+  applyBridgeUrl("http://127.0.0.1:8765");
+});
+
+document.getElementById("btn-hub-local").addEventListener("click", () => {
+  applyBridgeUrl("http://localhost:8765");
+});
+
+document.getElementById("btn-hub-save").addEventListener("click", () => {
+  applyBridgeUrl(hubInputEl.value.trim() || "http://127.0.0.1:8765");
 });
 
 refresh();

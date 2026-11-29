@@ -92,6 +92,9 @@ type chatView struct {
 	pendingFilesBox *fyne.Container
 	inputEntry      *imeEntry
 	autoAckCheck    *widget.Check
+	sendTarget      string // "browser" | "local"
+	targetWebBtn    *widget.Button
+	targetLocalBtn  *widget.Button
 	sendBtn         *widget.Button
 }
 
@@ -101,6 +104,7 @@ func newChatView(ui *DesktopUI) fyne.CanvasObject {
 		visibleLimit: 15,
 		items:        make(map[string]*chatItemHandle),
 		thumbCache:   make(map[string]image.Image),
+		sendTarget:   "browser",
 	}
 	ui.chat = v
 
@@ -123,6 +127,10 @@ func newChatView(ui *DesktopUI) fyne.CanvasObject {
 	v.autoAckCheck = widget.NewCheck("自动 ACK", nil)
 	v.autoAckCheck.SetChecked(true)
 
+	v.targetWebBtn = widget.NewButton("浏览器", func() { v.setSendTarget("browser") })
+	v.targetLocalBtn = widget.NewButton("本地", func() { v.setSendTarget("local") })
+	v.syncSendTargetUI()
+
 	attachBtn := widget.NewButton("+ 附件/图片", v.pickAttachment)
 	v.sendBtn = widget.NewButton("发送", v.send)
 	v.sendBtn.Importance = widget.HighImportance
@@ -131,7 +139,14 @@ func newChatView(ui *DesktopUI) fyne.CanvasObject {
 		v.pendingFilesBox,
 		v.inputEntry,
 		container.NewBorder(nil, nil,
-			container.NewHBox(attachBtn, v.autoAckCheck),
+			container.NewHBox(
+				attachBtn,
+				v.autoAckCheck,
+				widget.NewSeparator(),
+				coloredText("目标:", colText2, 12, false),
+				v.targetWebBtn,
+				v.targetLocalBtn,
+			),
 			v.sendBtn,
 		),
 	))
@@ -139,20 +154,48 @@ func newChatView(ui *DesktopUI) fyne.CanvasObject {
 	return container.NewBorder(nil, composer, nil, nil, v.timelineScroll)
 }
 
+func (v *chatView) setSendTarget(target string) {
+	if target != "local" {
+		target = "browser"
+	}
+	v.sendTarget = target
+	v.syncSendTargetUI()
+}
+
+func (v *chatView) syncSendTargetUI() {
+	if v.sendTarget == "local" {
+		v.targetWebBtn.Importance = widget.MediumImportance
+		v.targetLocalBtn.Importance = widget.HighImportance
+		v.autoAckCheck.Disable()
+		v.inputEntry.SetPlaceHolder("输入消息发送给当前本地 Agent（Enter 发送，Shift+Enter 换行）…")
+	} else {
+		v.targetWebBtn.Importance = widget.HighImportance
+		v.targetLocalBtn.Importance = widget.MediumImportance
+		v.autoAckCheck.Enable()
+		v.inputEntry.SetPlaceHolder("输入消息发送给 Web 端（Enter 发送，Shift+Enter 换行）…")
+	}
+	v.targetWebBtn.Refresh()
+	v.targetLocalBtn.Refresh()
+	v.inputEntry.Refresh()
+}
+
 func (v *chatView) pickAttachment() {
-	fd := dialog.NewFileOpen(func(rc fyne.URIReadCloser, err error) {
-		if err != nil || rc == nil {
+	go func() {
+		paths, err := platform.PickOpenFiles("选择要发送的附件（支持 Ctrl/Shift 多选与按修改时间排序）", nil, true)
+		if err != nil {
+			fyne.Do(func() {
+				dialog.ShowError(err, v.ui.win)
+			})
 			return
 		}
-		_ = rc.Close()
-		p := rc.URI().Path()
-		if p != "" {
-			v.pendingFiles = append(v.pendingFiles, p)
-			v.renderPendingFiles()
+		if len(paths) == 0 {
+			return
 		}
-	}, v.ui.win)
-	fd.Resize(fyne.NewSize(760, 500))
-	fd.Show()
+		fyne.Do(func() {
+			v.pendingFiles = append(v.pendingFiles, paths...)
+			v.renderPendingFiles()
+		})
+	}()
 }
 
 func (v *chatView) renderPendingFiles() {
@@ -178,7 +221,13 @@ func (v *chatView) send() {
 	v.sendBtn.Disable()
 	defer v.sendBtn.Enable()
 
-	if _, err := v.ui.hub.SendLocalWithFiles(txt, files, v.autoAckCheck.Checked); err != nil {
+	var err error
+	if v.sendTarget == "local" {
+		_, err = v.ui.hub.SendLocalToAgent(txt, files)
+	} else {
+		_, err = v.ui.hub.SendLocalWithFiles(txt, files, v.autoAckCheck.Checked)
+	}
+	if err != nil {
 		dialog.ShowError(err, v.ui.win)
 		return
 	}
@@ -310,7 +359,14 @@ func (v *chatView) buildMessageItem(m *core.Message, root string) *chatItemHandl
 
 	who := "Web 端"
 	bgCol := colBubbleIn
-	if m.Direction == core.DirOutbound {
+	if m.Direction == core.DirInbound && m.Source == "desktop-workbench" {
+		if m.Target != "" {
+			who = "控制台 → " + m.Target
+		} else {
+			who = "控制台 → 本地"
+		}
+		bgCol = colBubbleOut
+	} else if m.Direction == core.DirOutbound {
 		who = "本地"
 		if m.Source != "" {
 			who = m.Source
@@ -327,7 +383,7 @@ func (v *chatView) buildMessageItem(m *core.Message, root string) *chatItemHandl
 		errTxt.Hide()
 	}
 
-	bodyText := widget.NewLabel(m.Text)
+	bodyText := widget.NewLabel(sanitizeFyneText(m.Text))
 	bodyText.Wrapping = fyne.TextWrapWord
 
 	var attachObjects []fyne.CanvasObject

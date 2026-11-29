@@ -1,6 +1,10 @@
 package doubao_work
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
 
 func TestExtractSessionID(t *testing.T) {
 	cases := map[string]string{
@@ -175,5 +179,149 @@ func TestManualPromptAndColdStartSafety(t *testing.T) {
 	}, lockedID)
 	if dec2.replyToForward != reply {
 		t.Fatalf("manual prompt reply in background tab = %q, want %q", dec2.replyToForward, reply)
+	}
+}
+
+func sampleDoubaoQuestions() []doubaoQuestion {
+	return []doubaoQuestion{
+		{
+			ID:        "question_1",
+			Type:      "single_choice",
+			Title:     "下行附件接收情况？",
+			AllowText: true,
+			Options: []doubaoQuestionOption{
+				{ID: "option_1", Label: "两个都到了且哈希全对", Description: "下行判 PASS"},
+				{ID: "option_2", Label: "只到了链接没到文件", Description: "记 FAIL"},
+				{ID: "option_3", Label: "只到一个"},
+			},
+		},
+		{
+			ID:        "question_2",
+			Type:      "multiple_choice",
+			Title:     "下一轮优先测哪些桥接能力？",
+			AllowText: true,
+			Options: []doubaoQuestionOption{
+				{ID: "option_1", Label: "图片附件"},
+				{ID: "option_2", Label: "文档附件"},
+				{ID: "option_3", Label: "长文本分段"},
+				{ID: "option_4", Label: "并发与顺序"},
+			},
+		},
+		{
+			ID:        "question_3",
+			Type:      "single_choice",
+			Title:     "结果落在哪里？",
+			AllowText: true,
+			Options: []doubaoQuestionOption{
+				{ID: "option_1", Label: "只在本会话口头报"},
+				{ID: "option_2", Label: "写成 Markdown 报告"},
+			},
+		},
+	}
+}
+
+func TestDoubaoQuestionFormatAndParse(t *testing.T) {
+	qs := sampleDoubaoQuestions()
+	txt := formatDoubaoQuestions(qs)
+	for _, want := range []string{
+		"【中转桥 问题选择器 · 豆包工作版 · 共 3 题，等待回复】",
+		"Q1（单选）：下行附件接收情况？",
+		"Q2（多选）：下一轮优先测哪些桥接能力？",
+		"Q3（单选）：结果落在哪里？",
+		"1. 两个都到了且哈希全对 — 下行判 PASS",
+		"（或直接填写自定义说明）",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("formatted questions missing %q:\n%s", want, txt)
+		}
+	}
+
+	got := parseDoubaoQuestionAnswers("Q1: 1\nQ2: 4,2\nQ3: 自定义：放桌面 tmp 目录即可", qs)
+	want := []doubaoQuestionAnswer{
+		{OptionIndices: []int{1}},
+		{OptionIndices: []int{4, 2}},
+		{CustomText: "放桌面 tmp 目录即可"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parsed =\n%#v\nwant:\n%#v", got, want)
+	}
+
+	// All skip vs partial skip
+	skipAll, _ := resolveDoubaoPanelAnswers(parseDoubaoQuestionAnswers("跳过", qs))
+	if !skipAll {
+		t.Fatalf("expected skipAll=true for global skip")
+	}
+	skipAll2, resolved := resolveDoubaoPanelAnswers(parseDoubaoQuestionAnswers("Q1: 2\nQ2: 跳过\nQ3: 1", qs))
+	if skipAll2 {
+		t.Fatalf("expected skipAll=false when some questions answered")
+	}
+	wantResolved := []doubaoQuestionAnswer{
+		{OptionIndices: []int{2}},
+		{CustomText: doubaoSingleSkipCustomText},
+		{OptionIndices: []int{1}},
+	}
+	if !reflect.DeepEqual(resolved, wantResolved) {
+		t.Fatalf("resolved =\n%#v\nwant:\n%#v", resolved, wantResolved)
+	}
+}
+
+func TestDoubaoReconcileQuestionPanelAndFollowUp(t *testing.T) {
+	const sid = "38456630283655682"
+	url := "doubaowork://doubaowork-chat/chat/" + sid
+	a := NewAdapter(nil, "", nil, "")
+	a.currentTargetID = "fg-1"
+	qs := sampleDoubaoQuestions()
+
+	// 1. Initial baseline
+	a.reconcileDOMStateLocked(doubaoDOMState{
+		Href:        url,
+		SendCount:   1,
+		RecvCount:   1,
+		LastText:    "收到，开始出题",
+		LastHasCopy: true,
+		LastHasBar:  true,
+	}, sid)
+
+	// 2. Doubao pops 3-question panel (LastHasCopy=false, LastText="")
+	qState := doubaoDOMState{
+		Href:             url,
+		SendCount:        2,
+		RecvCount:        2,
+		LastText:         "",
+		LastHasCopy:      false,
+		LastHasBar:       true,
+		HasQuestionPanel: true,
+		QuestionID:       "clarify-001",
+		Questions:        qs,
+	}
+	dec1 := a.reconcileDOMStateLocked(qState, sid)
+	if dec1.replyToForward != "" {
+		t.Fatalf("first tick should wait for stability")
+	}
+	dec2 := a.reconcileDOMStateLocked(qState, sid)
+	if !strings.Contains(dec2.replyToForward, "【中转桥 问题选择器 · 豆包工作版 · 共 3 题，等待回复】") || !strings.Contains(dec2.replyToForward, "Q2（多选）") {
+		t.Fatalf("expected packaged question panel, got %q", dec2.replyToForward)
+	}
+
+	// 3. No duplicate forward while panel stays open
+	dec3 := a.reconcileDOMStateLocked(qState, sid)
+	if dec3.replyToForward != "" {
+		t.Fatalf("must not duplicate forward while question panel open, got %q", dec3.replyToForward)
+	}
+
+	// 4. After answering, panel closes and Doubao finishes follow-up reply in the same RecvCount
+	doneState := doubaoDOMState{
+		Href:             url,
+		SendCount:        2,
+		RecvCount:        2,
+		LastText:         "已收到你的三项确认，下面开始执行。",
+		LastHasCopy:      true,
+		LastHasBar:       true,
+		HasQuestionPanel: false,
+	}
+	_ = a.reconcileDOMStateLocked(doneState, sid)
+	decDone := a.reconcileDOMStateLocked(doneState, sid)
+	if decDone.replyToForward != "已收到你的三项确认，下面开始执行。" {
+		t.Fatalf("expected follow-up reply, got %q", decDone.replyToForward)
 	}
 }

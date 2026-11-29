@@ -18,6 +18,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"webAi-bridge/internal/adapters/doubao_work"
+	"webAi-bridge/internal/adapters/trae_cn"
 	"webAi-bridge/internal/core"
 	"webAi-bridge/internal/platform"
 	"webAi-bridge/internal/ui"
@@ -42,6 +43,14 @@ func main() {
 		}
 	}
 	hub.RegisterAdapter(doubao_work.NewAdapter(hub, store.Root(), logger, cdpBase))
+
+	traeCDPBase := os.Getenv("TRAE_CDP_URL")
+	if traeCDPBase == "" {
+		if port := store.State().TraeCDPPort; port > 0 {
+			traeCDPBase = fmt.Sprintf("http://127.0.0.1:%d", port)
+		}
+	}
+	hub.RegisterAdapter(trae_cn.NewAdapter(hub, store.Root(), logger, traeCDPBase))
 	hub.Start()
 
 	ln, err := net.Listen("tcp", core.ListenAddr)

@@ -144,6 +144,30 @@ func formatQueueTime(createdAt string) string {
 	return s
 }
 
+// sanitizeFyneText strips Unicode variation selectors, ZWJ/zero-width marks, and control chars
+// that trigger an upstream panic in go-text/typesetting@v0.3.5 shaping.cutRun (empty glyph run)
+// when Fyne v2.8.3 wraps or truncates labels. Original text is always preserved for clipboard/storage.
+func sanitizeFyneText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\uFE0E' || r == '\uFE0F' || r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\uFEFF':
+			continue
+		case r >= 0xE0100 && r <= 0xE01EF: // Variation Selectors Supplement
+			continue
+		case r < 0x20 && r != '\n' && r != '\r' && r != '\t':
+			continue
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
 func (v *queuesView) refresh(inPend, outPend int) {
 	v.inTabBtn.SetText(fmt.Sprintf("入栈 (%d)", inPend))
 	v.outTabBtn.SetText(fmt.Sprintf("出栈 (%d)", outPend))
@@ -159,7 +183,11 @@ func (v *queuesView) refresh(inPend, outPend int) {
 	if joined != v.lastLog {
 		v.lastLog = joined
 		v.logEntry.SetText(joined)
-		v.logEntry.CursorRow = len(logs)
+		if len(logs) > 0 {
+			v.logEntry.CursorRow = len(logs) - 1
+		} else {
+			v.logEntry.CursorRow = 0
+		}
 	}
 }
 
@@ -198,16 +226,16 @@ func (v *queuesView) renderQueueBox(dir string, items []*core.Message, box *fyne
 		msgID := m.ID
 		key := dir + ":" + msgID
 
-		summary := strings.ReplaceAll(strings.TrimSpace(m.Text), "\n", " ")
-		if len([]rune(summary)) > 72 {
+		summary := sanitizeFyneText(strings.ReplaceAll(strings.TrimSpace(m.Text), "\n", " "))
+		if len([]rune(summary)) > 48 {
 			runes := []rune(summary)
-			summary = string(runes[:72]) + "…"
+			summary = string(runes[:48]) + "…"
 		}
 		if len(m.Files) > 0 {
 			summary = fmt.Sprintf("[%d附件] %s", len(m.Files), summary)
 		}
 		sumLbl := widget.NewLabel(summary)
-		sumLbl.Truncation = fyne.TextTruncateEllipsis
+		sumLbl.Truncation = fyne.TextTruncateOff
 
 		var actions []fyne.CanvasObject
 		if dir == core.DirInbound {
@@ -238,6 +266,7 @@ func (v *queuesView) renderQueueBox(dir string, items []*core.Message, box *fyne
 			if m.Status == core.StatusQueued || m.Status == core.StatusDispatched || m.Status == core.StatusDeadLetter {
 				discBtn := widget.NewButton("丢弃", func() {
 					v.ui.store.DiscardMessage(core.DirOutbound, msgID)
+					v.ui.hub.CancelOutbound(msgID)
 					v.ui.hub.BroadcastState()
 					v.ui.hub.BroadcastQueueUpdate()
 				})
@@ -254,7 +283,7 @@ func (v *queuesView) renderQueueBox(dir string, items []*core.Message, box *fyne
 		)
 
 		// Expandable drawer showing full message text, metadata, attachments, and copy button
-		fullLbl := widget.NewLabel(m.Text)
+		fullLbl := widget.NewLabel(sanitizeFyneText(m.Text))
 		fullLbl.Wrapping = fyne.TextWrapWord
 
 		metaLine := fmt.Sprintf("来源: %s   目标: %s   尝试: %d", m.Source, m.Target, m.Attempts)

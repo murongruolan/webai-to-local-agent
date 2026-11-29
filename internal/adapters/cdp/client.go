@@ -324,3 +324,40 @@ func (s *CDPSession) InsertText(ctx context.Context, text string) error {
 	_, err := s.Call(ctx, "Input.insertText", map[string]any{"text": text})
 	return err
 }
+
+// SetFileInputFiles attaches local disk file paths directly onto an <input type="file"> element via CDP DOM domain.
+func (s *CDPSession) SetFileInputFiles(ctx context.Context, selector string, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	docRaw, err := s.Call(ctx, "DOM.getDocument", map[string]any{"depth": 1})
+	if err != nil {
+		return fmt.Errorf("DOM.getDocument: %w", err)
+	}
+	var docRes struct {
+		Root struct {
+			NodeID int `json:"nodeId"`
+		} `json:"root"`
+	}
+	if err := json.Unmarshal(docRaw, &docRes); err != nil || docRes.Root.NodeID == 0 {
+		return fmt.Errorf("invalid DOM root node")
+	}
+	qRaw, err := s.Call(ctx, "DOM.querySelector", map[string]any{
+		"nodeId":   docRes.Root.NodeID,
+		"selector": selector,
+	})
+	if err != nil {
+		return fmt.Errorf("DOM.querySelector(%s): %w", selector, err)
+	}
+	var qRes struct {
+		NodeID int `json:"nodeId"`
+	}
+	if err := json.Unmarshal(qRaw, &qRes); err != nil || qRes.NodeID == 0 {
+		return fmt.Errorf("file input %q not found", selector)
+	}
+	_, err = s.Call(ctx, "DOM.setFileInputFiles", map[string]any{
+		"nodeId": qRes.NodeID,
+		"files":  files,
+	})
+	return err
+}

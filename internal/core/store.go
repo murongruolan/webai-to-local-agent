@@ -111,11 +111,25 @@ func (s *Store) Close() {
 func (s *Store) writeWorker() {
 	defer close(s.doneCh)
 	for w := range s.writeCh {
-		s.writeAtomic(w.Path, w.Data)
+		if w.Path != "" {
+			s.writeAtomic(w.Path, w.Data)
+		}
 		if w.OnOK != nil {
 			w.OnOK()
 		}
 	}
+}
+
+func (s *Store) flushWrites() {
+	done := make(chan struct{})
+	s.writeMu.RLock()
+	if s.closed {
+		s.writeMu.RUnlock()
+		return
+	}
+	s.writeCh <- diskWrite{OnOK: func() { close(done) }}
+	s.writeMu.RUnlock()
+	<-done
 }
 
 func (s *Store) writeAtomic(path string, data []byte) {
@@ -465,8 +479,17 @@ func (s *Store) ToggleCircuitGuard() BridgeState {
 func (s *Store) SetActiveTarget(target string) BridgeState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if strings.TrimSpace(target) != "" {
-		s.state.ActiveTarget = strings.TrimSpace(target)
+	next := strings.TrimSpace(target)
+	if next != "" {
+		prev := s.state.ActiveTarget
+		if next != "file_queue" && s.state.LockedAgentSessionID != "" {
+			if (s.state.LockedAgentTarget != "" && s.state.LockedAgentTarget != next) ||
+				(s.state.LockedAgentTarget == "" && prev != "" && prev != "file_queue" && prev != next) {
+				s.state.LockedAgentSessionID = ""
+				s.state.LockedAgentTarget = ""
+			}
+		}
+		s.state.ActiveTarget = next
 		s.persistStateLocked()
 	}
 	return s.state
@@ -483,7 +506,13 @@ func (s *Store) SetLockedSessionID(sessionID string) BridgeState {
 func (s *Store) SetLockedAgentSessionID(sessionID string) BridgeState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state.LockedAgentSessionID = strings.TrimSpace(sessionID)
+	sid := strings.TrimSpace(sessionID)
+	s.state.LockedAgentSessionID = sid
+	if sid == "" {
+		s.state.LockedAgentTarget = ""
+	} else {
+		s.state.LockedAgentTarget = s.state.ActiveTarget
+	}
 	s.persistStateLocked()
 	return s.state
 }
@@ -538,10 +567,12 @@ func parseMsgTime(m *Message) (time.Time, bool) {
 // CleanupExpired removes finalized (acked/discarded) queue entries and their attachments older than RetentionDays.
 // Queued, dispatched, and dead_letter messages are never removed.
 func (s *Store) CleanupExpired(now time.Time, force bool) (removedIn int, removedOut int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var removeFiles []string
+	var removeDirs []string
 
+	s.mu.Lock()
 	if s.state.AutoCleanDisabled && !force {
+		s.mu.Unlock()
 		return 0, 0
 	}
 	days := s.effectiveRetentionDaysLocked()
@@ -558,11 +589,11 @@ func (s *Store) CleanupExpired(now time.Time, force bool) (removedIn int, remove
 				continue
 			}
 			delete(m, id)
-			_ = os.Remove(filepath.Join(s.root, "queue", dir, id+".json"))
+			removeFiles = append(removeFiles, filepath.Join(s.root, "queue", dir, id+".json"))
 			if dir == DirInbound {
-				_ = os.RemoveAll(filepath.Join(s.root, "inbox", id))
+				removeDirs = append(removeDirs, filepath.Join(s.root, "inbox", id))
 			} else {
-				_ = os.RemoveAll(filepath.Join(s.root, "outbox", id))
+				removeDirs = append(removeDirs, filepath.Join(s.root, "outbox", id))
 			}
 			removed++
 		}
@@ -573,6 +604,18 @@ func (s *Store) CleanupExpired(now time.Time, force bool) (removedIn int, remove
 	removedOut = cleanMap(DirOutbound, s.outbound)
 	if removedOut > 0 {
 		s.syncLegacyOutboxFileLocked()
+	}
+	s.mu.Unlock()
+
+	if len(removeFiles) > 0 || len(removeDirs) > 0 {
+		// Drain pending async writes (e.g. .done / message.json) before removing expired files/dirs.
+		s.flushWrites()
+		for _, p := range removeFiles {
+			_ = os.Remove(p)
+		}
+		for _, d := range removeDirs {
+			_ = os.RemoveAll(d)
+		}
 	}
 	return removedIn, removedOut
 }
@@ -615,6 +658,25 @@ func (s *Store) SetDoubaoEnv(exePath, userDataPath, bridgeDataPath string, cdpPo
 	if cdpPort > 0 {
 		s.state.DoubaoCDPPort = cdpPort
 	}
+	s.persistStateLocked()
+	return s.state
+}
+
+func (s *Store) SetTraeEnv(exePath string, cdpPort int) BridgeState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.TraeExePath = strings.TrimSpace(exePath)
+	if cdpPort > 0 {
+		s.state.TraeCDPPort = cdpPort
+	}
+	s.persistStateLocked()
+	return s.state
+}
+
+func (s *Store) SetTraeAutoSwitch(enabled bool) BridgeState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.TraeAutoSwitch = enabled
 	s.persistStateLocked()
 	return s.state
 }
@@ -1052,6 +1114,50 @@ func (s *Store) EnqueueInbound(text string, replyCount int, links []string, page
 	return cloneMessage(m), true, false
 }
 
+// EnqueueManualInbound queues a message authored in the desktop workbench directly to the active local Agent.
+func (s *Store) EnqueueManualInbound(source, text string, files map[string][]byte) *Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	id := s.nextIDLocked(now)
+	savedFiles := make([]string, 0, len(files))
+	for name, raw := range files {
+		safe := SafeName(name)
+		s.writeAtomic(filepath.Join(s.root, "inbox", id, "files", safe), raw)
+		savedFiles = append(savedFiles, safe)
+	}
+	sort.Strings(savedFiles)
+
+	if strings.TrimSpace(source) == "" {
+		source = "desktop-workbench"
+	}
+	m := &Message{
+		ID:        id,
+		Direction: DirInbound,
+		Source:    source,
+		Target:    s.state.ActiveTarget,
+		Text:      text,
+		Files:     savedFiles,
+		Status:    StatusQueued,
+		CreatedAt: now.Format("2006-01-02 15:04:05"),
+		UpdatedAt: now.Format(time.RFC3339),
+	}
+	s.inbound[id] = m
+	s.persistMsgLocked(m)
+
+	lt := legacyInboxTask{
+		ID:      id,
+		Text:    text,
+		Files:   savedFiles,
+		Created: m.CreatedAt,
+	}
+	if raw, err := json.MarshalIndent(lt, "", "  "); err == nil {
+		s.asyncWrite(filepath.Join(s.root, "inbox", id, "message.json"), raw, nil)
+	}
+	return cloneMessage(m)
+}
+
 // EnqueueOutbound queues a reply/command destined for Web Gemini.
 func (s *Store) EnqueueOutbound(id, source, text string, files []string) *Message {
 	s.mu.Lock()
@@ -1190,13 +1296,13 @@ func (s *Store) recordOutboundCircuitLocked(nowUnix int64) {
 }
 
 // ClaimNextInbound selects the oldest queued inbound message for active Agent push.
+// Manual messages from "desktop-workbench" are allowed even while bridging is paused
+// so the user can test local Agent adapters directly without enabling Web bridging.
 func (s *Store) ClaimNextInbound(now time.Time) (*Message, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !s.state.Bridging || s.state.CircuitBroken {
-		return nil, false
-	}
+	allowAuto := s.state.Bridging && !s.state.CircuitBroken
 	list := s.listLocked(s.inbound)
 	for _, item := range list {
 		if item.Status == StatusDispatched {
@@ -1213,6 +1319,9 @@ func (s *Store) ClaimNextInbound(now time.Time) (*Message, bool) {
 	}
 	for _, item := range list {
 		if item.Status == StatusQueued {
+			if !allowAuto && item.Source != "desktop-workbench" {
+				continue
+			}
 			orig := s.inbound[item.ID]
 			orig.Status = StatusDispatched
 			orig.Attempts++
@@ -1222,6 +1331,55 @@ func (s *Store) ClaimNextInbound(now time.Time) (*Message, bool) {
 		}
 	}
 	return nil, false
+}
+
+// RecordLocalOutboundReply stores a local-test reply directly as acked so it shows in the
+// desktop Chat view without being sent to Web Gemini when bridging is later resumed.
+func (s *Store) RecordLocalOutboundReply(id, source, text string, files []string) *Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	if strings.TrimSpace(id) == "" {
+		id = s.nextIDLocked(now)
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "local-agent"
+	}
+	m := &Message{
+		ID:        id,
+		Direction: DirOutbound,
+		Source:    source + " (本地测试)",
+		Target:    "desktop-workbench",
+		Text:      text,
+		Files:     nonNilSlice(files),
+		Status:    StatusAcked,
+		CreatedAt: now.Format("2006-01-02 15:04:05"),
+		UpdatedAt: now.Format(time.RFC3339),
+		AckedAt:   now.Format(time.RFC3339),
+	}
+	s.outbound[id] = m
+	s.persistMsgLocked(m)
+	return cloneMessage(m)
+}
+
+// HoldInbound returns an in-flight inbound message back to queued without consuming retry attempts.
+func (s *Store) HoldInbound(id, reason string) (*Message, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	m, exists := s.inbound[id]
+	if !exists {
+		return nil, false
+	}
+	m.Status = StatusQueued
+	if m.Attempts > 0 {
+		m.Attempts--
+	}
+	m.LastError = strings.TrimSpace(reason)
+	m.UpdatedAt = time.Now().Format(time.RFC3339)
+	s.persistMsgLocked(m)
+	return cloneMessage(m), true
 }
 
 // AckInbound marks an inbound task as processed (or failed/re-queued).

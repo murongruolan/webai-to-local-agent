@@ -19,7 +19,7 @@ import (
 
 const doubaoStateJS = `(() => {
   const editor = document.querySelector('[data-testid="chat_input_input"] .tiptap.ProseMirror');
-  const sendBtn = document.querySelector('[data-testid="chat_input_send_button"]');
+  const sendBtn = document.querySelector('[data-testid="chat_input"]:not([data-input-engine-input-id^="interaction-ask:"]) [data-testid="chat_input_send_button"]');
   const sends = document.querySelectorAll('[data-testid="send_message"]');
   const recvs = [...document.querySelectorAll('[data-testid="receive_message"]')];
   const attachCount = document.querySelectorAll('[data-testid="attachment_file_item"]').length;
@@ -55,6 +55,70 @@ const doubaoStateJS = `(() => {
     }
     lastAttachSig = attachSigs.join('\n');
   }
+
+  // Detect DoubaoWork interactive question panel (block_type: 10082 / interaction_ask_block).
+  let hasQuestionPanel = false;
+  let questionID = '';
+  let questions = [];
+  const qCloseBtn = document.querySelector('[data-testid="chat_input_question_close_button"]');
+  const qSec = qCloseBtn ? qCloseBtn.closest('section') : null;
+  if (qSec) {
+    try {
+      const fkey = Object.keys(qSec).find(k => k.startsWith('__reactFiber'));
+      let f = fkey ? qSec[fkey] : null;
+      for (let d = 0; d < 10 && f; d++, f = f.return) {
+        const blk =
+          f.memoizedProps?.block?.content?.interaction_ask_block ||
+          f.memoizedProps?.interaction?.block?.content?.interaction_ask_block;
+        if (blk && Array.isArray(blk.questions) && blk.questions.length > 0) {
+          questionID = String(blk.clarify_id || f.memoizedProps?.block?.block_id || '').trim();
+          questions = blk.questions.map((q, qi) => ({
+            id: String(q.question_id || ('question_' + (qi + 1))),
+            type: Number(q.type) === 2 ? 'multiple_choice' : 'single_choice',
+            title: String(q.title || '').trim(),
+            allowText: q.question_capability ? Boolean(q.question_capability.allow_text) : true,
+            options: Array.isArray(q.options)
+              ? q.options.map((o, oi) => ({
+                  id: String(o.option_id || ('option_' + (oi + 1))),
+                  label: String(o.label || '').trim(),
+                  description: String(o.description || '').trim(),
+                }))
+              : [],
+          }));
+          break;
+        }
+      }
+    } catch {}
+    // DOM fallback if React fiber structure changes in a future DoubaoWork build.
+    if (questions.length === 0) {
+      const titleEl = qSec.querySelector('header h2');
+      const title = titleEl ? (titleEl.innerText || titleEl.textContent || '').trim() : '';
+      const labels = [...qSec.querySelectorAll('fieldset label')];
+      const hasCheckbox = !!qSec.querySelector('fieldset input[type="checkbox"]');
+      const opts = labels.map((lblEl, idx) => {
+        const inp = lblEl.querySelector('input');
+        const textDivs = [...lblEl.querySelectorAll('div > div')];
+        const label = textDivs[0] ? (textDivs[0].innerText || '').trim() : (lblEl.innerText || '').trim();
+        const description = textDivs[1] ? (textDivs[1].innerText || '').trim() : '';
+        return {
+          id: (inp && inp.value) || ('option_' + (idx + 1)),
+          label,
+          description,
+        };
+      });
+      if (title || opts.length > 0) {
+        questions = [{
+          id: 'question_1',
+          type: hasCheckbox ? 'multiple_choice' : 'single_choice',
+          title,
+          allowText: !!qSec.querySelector('textarea[data-testid="chat_input_input"]'),
+          options: opts,
+        }];
+      }
+    }
+    hasQuestionPanel = questions.length > 0;
+  }
+
   return {
     href: location.href || '',
     title: document.title || '',
@@ -62,6 +126,9 @@ const doubaoStateJS = `(() => {
     editorText: editor ? (editor.innerText || '').trim() : '',
     sendBtnPresent: !!sendBtn,
     sendBtnDisabled: !!(sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')),
+    hasQuestionPanel,
+    questionID,
+    questions,
     sendCount: sends.length,
     recvCount: recvs.length,
     attachCount,
@@ -213,19 +280,22 @@ const doubaoExtractAttachmentsJS = `(async () => {
 })()`
 
 type doubaoDOMState struct {
-	Href            string `json:"href"`
-	Title           string `json:"title"`
-	HasEditor       bool   `json:"hasEditor"`
-	EditorText      string `json:"editorText"`
-	SendBtnPresent  bool   `json:"sendBtnPresent"`
-	SendBtnDisabled bool   `json:"sendBtnDisabled"`
-	SendCount       int    `json:"sendCount"`
-	RecvCount       int    `json:"recvCount"`
-	AttachCount     int    `json:"attachCount"`
-	LastText        string `json:"lastText"`
-	LastHasCopy     bool   `json:"lastHasCopy"`
-	LastHasBar      bool   `json:"lastHasBar"`
-	LastAttachSig   string `json:"lastAttachSig"`
+	Href             string           `json:"href"`
+	Title            string           `json:"title"`
+	HasEditor        bool             `json:"hasEditor"`
+	EditorText       string           `json:"editorText"`
+	SendBtnPresent   bool             `json:"sendBtnPresent"`
+	SendBtnDisabled  bool             `json:"sendBtnDisabled"`
+	HasQuestionPanel bool             `json:"hasQuestionPanel"`
+	QuestionID       string           `json:"questionID"`
+	Questions        []doubaoQuestion `json:"questions"`
+	SendCount        int              `json:"sendCount"`
+	RecvCount        int              `json:"recvCount"`
+	AttachCount      int              `json:"attachCount"`
+	LastText         string           `json:"lastText"`
+	LastHasCopy      bool             `json:"lastHasCopy"`
+	LastHasBar       bool             `json:"lastHasBar"`
+	LastAttachSig    string           `json:"lastAttachSig"`
 }
 
 type doubaoExtractedAttachment struct {
@@ -265,6 +335,7 @@ type Adapter struct {
 	baselineLastText      string
 	baselineLastAttachSig string
 	awaitingReply         bool
+	awaitingManualLocal   bool
 	sawStreaming          bool
 	candidateText         string
 	candidateAttachSig    string
@@ -647,12 +718,12 @@ func (a *Adapter) ensureSession(ctx context.Context) (*cdp.CDPSession, bool, err
 		return nil, false, err
 	}
 
-	// If we just spawned a background locked tab, wait until ProseMirror mounts so immediate Dispatch succeeds.
+	// If we just spawned a background locked tab, wait until ProseMirror or question panel mounts so immediate Dispatch succeeds.
 	if usingManaged {
 		mountDeadline := time.Now().Add(6 * time.Second)
 		for time.Now().Before(mountDeadline) {
 			st, stErr := a.readDOMState(ctx, sess)
-			if stErr == nil && st.HasEditor {
+			if stErr == nil && (st.HasEditor || st.HasQuestionPanel) {
 				if st.Title != "" {
 					chosen.Title = st.Title
 				}
@@ -740,6 +811,7 @@ func (a *Adapter) readDOMState(ctx context.Context, sess *cdp.CDPSession) (douba
 type pollDecision struct {
 	replyToForward        string
 	forwardHasAttachments bool
+	fromManualLocal       bool
 	stateChanged          bool
 	switchToBG            bool
 	checkVisibleRebind    bool
@@ -774,17 +846,20 @@ func (a *Adapter) reconcileDOMStateLocked(st doubaoDOMState, lockedID string) po
 		dec.checkVisibleRebind = true
 	}
 
+	effectiveText := composeEffectiveReplyText(st)
+	readyForForward := st.LastHasCopy || (st.HasQuestionPanel && len(st.Questions) > 0)
+
 	if !a.hasBaseline {
 		// Wait for an existing conversation's history to mount before snapshotting baseline,
 		// otherwise old history appearing a tick later would look like a brand-new reply.
-		if newSID != "" && newSID != "new" && st.RecvCount == 0 && st.SendCount == 0 {
+		if newSID != "" && newSID != "new" && st.RecvCount == 0 && st.SendCount == 0 && !st.HasQuestionPanel {
 			return dec
 		}
 		a.hasBaseline = true
 		a.baselineHref = st.Href
 		a.baselineSendCount = st.SendCount
 		a.baselineRecvCount = st.RecvCount
-		a.baselineLastText = st.LastText
+		a.baselineLastText = effectiveText
 		a.baselineLastAttachSig = st.LastAttachSig
 		a.candidateText = ""
 		a.candidateAttachSig = ""
@@ -804,7 +879,7 @@ func (a *Adapter) reconcileDOMStateLocked(st doubaoDOMState, lockedID string) po
 			a.candidateText = ""
 			a.candidateAttachSig = ""
 			a.stableTicks = 0
-			if newSID != "" && newSID != "new" && st.RecvCount == 0 && st.SendCount == 0 {
+			if newSID != "" && newSID != "new" && st.RecvCount == 0 && st.SendCount == 0 && !st.HasQuestionPanel {
 				a.hasBaseline = false
 				a.baselineHref = st.Href
 				return dec
@@ -812,30 +887,31 @@ func (a *Adapter) reconcileDOMStateLocked(st doubaoDOMState, lockedID string) po
 			a.baselineHref = st.Href
 			a.baselineSendCount = st.SendCount
 			a.baselineRecvCount = st.RecvCount
-			a.baselineLastText = st.LastText
+			a.baselineLastText = effectiveText
 			a.baselineLastAttachSig = st.LastAttachSig
 			return dec
 		}
 	}
 
 	// Watch for both dispatched replies (awaitingReply) and manual prompts sent directly in DoubaoWork.
-	contentChanged := (st.LastText != "" && st.LastText != a.baselineLastText) ||
+	contentChanged := (effectiveText != "" && effectiveText != a.baselineLastText) ||
 		(st.LastAttachSig != "" && st.LastAttachSig != a.baselineLastAttachSig)
 	if st.RecvCount > 0 && (contentChanged || !st.LastHasCopy || (a.awaitingReply && st.RecvCount > a.baselineRecvCount)) {
 		a.sawStreaming = true
 	}
 	isNewReply := (st.RecvCount > 0 && contentChanged) ||
+		(st.HasQuestionPanel && contentChanged) ||
 		(st.RecvCount > a.baselineRecvCount && (a.awaitingReply || a.sawStreaming))
 	if !isNewReply && st.RecvCount > a.baselineRecvCount && !contentChanged && !a.awaitingReply && !a.sawStreaming {
 		// User scrolled up to load older paginated history while the latest message stayed identical.
 		a.baselineSendCount = st.SendCount
 		a.baselineRecvCount = st.RecvCount
 	}
-	if isNewReply && st.LastHasCopy && (st.LastText != "" || st.LastAttachSig != "") {
-		if st.LastText == a.candidateText && st.LastAttachSig == a.candidateAttachSig {
+	if isNewReply && readyForForward && (effectiveText != "" || st.LastAttachSig != "") {
+		if effectiveText == a.candidateText && st.LastAttachSig == a.candidateAttachSig {
 			a.stableTicks++
 		} else {
-			a.candidateText = st.LastText
+			a.candidateText = effectiveText
 			a.candidateAttachSig = st.LastAttachSig
 			a.stableTicks = 1
 		}
@@ -844,20 +920,23 @@ func (a *Adapter) reconcileDOMStateLocked(st doubaoDOMState, lockedID string) po
 			if hashScope == "" {
 				hashScope = st.Href
 			}
-			hash := core.Sha256Hex([]byte(hashScope + "|" + st.LastText + "|" + st.LastAttachSig))
+			hash := core.Sha256Hex([]byte(hashScope + "|" + st.QuestionID + "|" + effectiveText + "|" + st.LastAttachSig))
+			wasManual := a.awaitingManualLocal
 			a.awaitingReply = false
+			a.awaitingManualLocal = false
 			a.sawStreaming = false
 			a.baselineSendCount = st.SendCount
 			a.baselineRecvCount = st.RecvCount
-			a.baselineLastText = st.LastText
+			a.baselineLastText = effectiveText
 			a.baselineLastAttachSig = st.LastAttachSig
 			a.candidateText = ""
 			a.candidateAttachSig = ""
 			a.stableTicks = 0
 			if hash != a.lastForwardedHash {
 				a.lastForwardedHash = hash
-				dec.replyToForward = st.LastText
+				dec.replyToForward = effectiveText
 				dec.forwardHasAttachments = st.LastAttachSig != ""
+				dec.fromManualLocal = wasManual
 			}
 		}
 	} else {
@@ -917,15 +996,20 @@ func (a *Adapter) pollOnce() {
 	}
 
 	if (dec.replyToForward != "" || dec.forwardHasAttachments) && a.hub != nil {
+		var attachments []core.AdapterAttachment
+		if dec.forwardHasAttachments {
+			extCtx, extCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			attachments = a.extractLastAttachments(extCtx, sess)
+			extCancel()
+		}
 		if a.hub.Store().State().Bridging {
 			if dec.forwardHasAttachments {
-				extCtx, extCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				attachments := a.extractLastAttachments(extCtx, sess)
-				extCancel()
 				a.hub.EnqueueAdapterReplyWithAttachments(a.Name(), dec.replyToForward, attachments)
 			} else {
 				a.hub.EnqueueAdapterReply(a.Name(), dec.replyToForward, nil)
 			}
+		} else if dec.fromManualLocal {
+			a.hub.RecordLocalTestReply(a.Name(), dec.replyToForward, attachments)
 		} else if a.logger != nil {
 			a.logger.Logf("doubao_work reply completed while bridging paused; skipped outbox")
 		}
@@ -999,7 +1083,7 @@ func (a *Adapter) Dispatch(ctx context.Context, msg *core.Message) error {
 			}
 			continue
 		}
-		isStreaming := pre.RecvCount > 0 && pre.LastHasBar && !pre.LastHasCopy
+		isStreaming := pre.RecvCount > 0 && pre.LastHasBar && !pre.LastHasCopy && !pre.HasQuestionPanel
 		if !isStreaming || time.Now().After(waitDeadline) {
 			break
 		}
@@ -1008,6 +1092,10 @@ func (a *Adapter) Dispatch(ctx context.Context, msg *core.Message) error {
 			return ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
+	}
+
+	if pre.HasQuestionPanel && len(pre.Questions) > 0 {
+		return a.answerQuestionPanel(ctx, sess, pre, msg)
 	}
 
 	if !pre.HasEditor {
@@ -1079,18 +1167,20 @@ func (a *Adapter) Dispatch(ctx context.Context, msg *core.Message) error {
 	a.baselineHref = pre.Href
 	a.baselineSendCount = pre.SendCount
 	a.baselineRecvCount = pre.RecvCount
-	a.baselineLastText = pre.LastText
+	a.baselineLastText = composeEffectiveReplyText(pre)
 	a.baselineLastAttachSig = pre.LastAttachSig
 	a.candidateText = ""
 	a.candidateAttachSig = ""
 	a.stableTicks = 0
 	a.sawStreaming = false
 	a.awaitingReply = true
+	a.awaitingManualLocal = msg.Source == "desktop-workbench"
 	a.mu.Unlock()
 
 	resetAwait := func() {
 		a.mu.Lock()
 		a.awaitingReply = false
+		a.awaitingManualLocal = false
 		a.sawStreaming = false
 		a.mu.Unlock()
 	}
@@ -1105,7 +1195,7 @@ func (a *Adapter) Dispatch(ctx context.Context, msg *core.Message) error {
 			Clicked  bool `json:"clicked"`
 		}
 		err := sess.Eval(ctx, `(() => {
-		  const btn = document.querySelector('[data-testid="chat_input_send_button"]');
+		  const btn = document.querySelector('[data-testid="chat_input"]:not([data-input-engine-input-id^="interaction-ask:"]) [data-testid="chat_input_send_button"]');
 		  if (!btn) return {found: false, disabled: true, clicked: false};
 		  const dis = !!(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
 		  if (dis) return {found: true, disabled: true, clicked: false};

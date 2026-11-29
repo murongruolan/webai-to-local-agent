@@ -1,7 +1,35 @@
 "use strict";
 
-const BRIDGE_HTTP = "http://127.0.0.1:8765";
-const BRIDGE_WS = "ws://127.0.0.1:8765/ws/extension";
+const DEFAULT_BRIDGE_HTTP = "http://127.0.0.1:8765";
+let bridgeHttpBase = DEFAULT_BRIDGE_HTTP;
+
+function normalizeBridgeHttp(raw) {
+  let s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return DEFAULT_BRIDGE_HTTP;
+  s = s.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+  if (!/^https?:\/\//i.test(s)) {
+    s = "http://" + s;
+  }
+  try {
+    const u = new URL(s);
+    if (!u.port && u.protocol === "http:") {
+      u.port = "8765";
+    }
+    return `${u.protocol}//${u.host}`;
+  } catch (_) {
+    return DEFAULT_BRIDGE_HTTP;
+  }
+}
+
+function getBridgeHttp() {
+  return bridgeHttpBase || DEFAULT_BRIDGE_HTTP;
+}
+
+function getBridgeWs() {
+  const base = getBridgeHttp();
+  const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+  return `${wsBase}/ws/extension`;
+}
 
 let ws = null;
 let wsConnected = false;
@@ -29,11 +57,45 @@ let hubState = {
 };
 let logs = [];
 let dispatchInProgress = false;
+let cancelAllEpoch = 0;
+let wakingTabForImages = false;
+const cancelledOutboundIds = new Set();
+
+const SUPPORTED_URL_PATTERNS = [
+  "https://gemini.google.com/*",
+  "https://chatgpt.com/*",
+  "https://chat.openai.com/*",
+];
+
+function isSupportedWebAIUrl(urlStr) {
+  try {
+    const u = new URL(urlStr || "");
+    const h = u.hostname.toLowerCase();
+    return h === "gemini.google.com" || h === "chatgpt.com" || h === "chat.openai.com";
+  } catch (_) {
+    return false;
+  }
+}
+
+function siteLabel(urlStr) {
+  try {
+    const h = new URL(urlStr || "").hostname.toLowerCase();
+    if (h === "chatgpt.com" || h === "chat.openai.com") return "ChatGPT";
+    if (h === "gemini.google.com") return "Gemini";
+  } catch (_) {}
+  return "WebAI";
+}
 
 function extractSessionId(urlStr) {
   try {
     const u = new URL(urlStr || "");
+    const host = u.hostname.toLowerCase();
     const parts = u.pathname.split("/").filter(Boolean);
+    if (host === "chatgpt.com" || host === "chat.openai.com") {
+      const cIdx = parts.indexOf("c");
+      if (cIdx >= 0 && parts[cIdx + 1]) return parts[cIdx + 1];
+      return "";
+    }
     const idx = parts[0] === "u" && /^\d+$/.test(parts[1] || "") ? 2 : 0;
     const rest = parts.slice(idx);
     if (rest[0] === "app" && rest[1]) return rest[1];
@@ -65,7 +127,10 @@ async function addLog(msg) {
 }
 
 async function initIdentityAndTab() {
-  const data = await chrome.storage.local.get(["clientId", "boundTabId", "lockedSessionId", "extLogs"]);
+  const data = await chrome.storage.local.get(["clientId", "boundTabId", "lockedSessionId", "extLogs", "bridgeHttpBase"]);
+  if (typeof data.bridgeHttpBase === "string" && data.bridgeHttpBase.trim()) {
+    bridgeHttpBase = normalizeBridgeHttp(data.bridgeHttpBase);
+  }
   if (data.clientId) {
     clientId = data.clientId;
   } else {
@@ -78,18 +143,18 @@ async function initIdentityAndTab() {
   if (typeof data.boundTabId === "number") {
     try {
       const tab = await chrome.tabs.get(data.boundTabId);
-      if (tab && tab.url && tab.url.startsWith("https://gemini.google.com/")) {
+      if (tab && tab.url && isSupportedWebAIUrl(tab.url)) {
         await bindTab(tab.id, tab.url, false);
         return;
       }
     } catch (_) {}
   }
-  await autoFindGeminiTab();
+  await autoFindWebAITab();
 }
 
-async function autoFindGeminiTab() {
+async function autoFindWebAITab() {
   try {
-    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    const tabs = await chrome.tabs.query({ url: SUPPORTED_URL_PATTERNS });
     if (tabs.length > 0) {
       const active = tabs.find((t) => t.active) || tabs[0];
       await bindTab(active.id, active.url || "", false);
@@ -108,9 +173,14 @@ async function ensureContentScript(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
+      files: ["page_hook.js"],
+      world: "MAIN",
+    }).catch(() => {});
+    await chrome.scripting.executeScript({
+      target: { tabId },
       files: ["content.js"],
     });
-    await addLog(`已自动向现有标签页 tab=${tabId} 注入 content.js`);
+    await addLog(`已自动向现有标签页 tab=${tabId} 注入脚本`);
     return true;
   } catch (e) {
     await addLog(`注入 content.js 失败 (tab=${tabId}): ${e?.message || e}`);
@@ -134,15 +204,29 @@ async function sendMessageWithInject(tabId, payload) {
 }
 
 async function bindTab(tabId, pageURL, notifyHub = true) {
+  const prevTabId = boundTabId;
   boundTabId = tabId;
   if (pageURL) boundTabUrl = pageURL;
   await chrome.storage.local.set({ boundTabId: tabId });
-  // Prevent Chrome/Edge Memory Saver from freezing the bound Gemini tab.
+  if (prevTabId != null && prevTabId !== tabId) {
+    chrome.tabs.sendMessage(prevTabId, {
+      type: "bridge_state_sync",
+      isBound: false,
+      wsConnected,
+      bridging: Boolean(hubState.bridging),
+      outboxPending: hubState.outbox_pending || 0,
+      inboxPending: hubState.inbox_pending || 0,
+      circuitBroken: Boolean(hubState.circuit_broken),
+      circuitReason: hubState.circuit_reason || "",
+      lockedSessionId,
+    }).catch(() => {});
+  }
+  // Prevent Chrome/Edge Memory Saver from freezing the bound WebAI tab.
   try {
     await chrome.tabs.update(tabId, { autoDiscardable: false });
   } catch (_) {}
   await ensureContentScript(tabId);
-  await addLog(`已绑定 Gemini 标签页 tab=${tabId} (防休眠已开启)`);
+  await addLog(`已绑定 ${siteLabel(boundTabUrl)} 标签页 tab=${tabId} (防休眠已开启)`);
   if (notifyHub && wsConnected) {
     sendWS({
       type: "bind_active",
@@ -153,6 +237,7 @@ async function bindTab(tabId, pageURL, notifyHub = true) {
     });
   }
   updateBadge();
+  pushStateToContent();
 }
 
 function updateBadge() {
@@ -207,18 +292,24 @@ async function connectWS() {
     }
   }
 
-  const url = `${BRIDGE_WS}?client_id=${encodeURIComponent(clientId)}&browser=${encodeURIComponent(detectBrowser())}&tab_id=${boundTabId || 0}&page_url=${encodeURIComponent(pageURL)}`;
+  const url = `${getBridgeWs()}?client_id=${encodeURIComponent(clientId)}&browser=${encodeURIComponent(detectBrowser())}&tab_id=${boundTabId || 0}&page_url=${encodeURIComponent(pageURL)}`;
+  let curWs = null;
   try {
-    ws = new WebSocket(url);
+    curWs = new WebSocket(url);
+    ws = curWs;
   } catch (e) {
     scheduleReconnect();
     return;
   }
 
-  ws.onopen = () => {
+  curWs.onopen = () => {
+    if (ws !== curWs) {
+      try { curWs.close(); } catch (_) {}
+      return;
+    }
     wsConnected = true;
     reconnectDelayMs = 1000;
-    addLog("已连接 Go 桥接中枢 WebSocket");
+    addLog(`已连接 Go 桥接中枢 (${getBridgeHttp()})`);
     updateBadge();
     sendWS({
       type: "sync",
@@ -244,7 +335,7 @@ async function connectWS() {
 
     clearInterval(pokeTimer);
     // Service Worker timer is NOT throttled by occluded Edge/Chrome windows;
-    // periodically poke content.js so backgrounded Gemini tabs still forward replies promptly.
+    // periodically poke content.js so backgrounded tabs still forward replies promptly.
     pokeTimer = setInterval(() => {
       if (wsConnected && hubState.bridging && boundTabId != null && !dispatchInProgress) {
         chrome.tabs.sendMessage(boundTabId, { type: "check_reply_now" }).catch(() => {});
@@ -252,14 +343,16 @@ async function connectWS() {
     }, 3000);
   };
 
-  ws.onmessage = (ev) => {
+  curWs.onmessage = (ev) => {
+    if (ws !== curWs) return;
     try {
       const frame = JSON.parse(ev.data);
       handleServerFrame(frame);
     } catch (_) {}
   };
 
-  ws.onclose = () => {
+  curWs.onclose = () => {
+    if (ws !== curWs) return;
     wsConnected = false;
     ws = null;
     clearInterval(pingTimer);
@@ -269,8 +362,8 @@ async function connectWS() {
     scheduleReconnect();
   };
 
-  ws.onerror = () => {
-    try { ws?.close(); } catch (_) {}
+  curWs.onerror = () => {
+    try { curWs?.close(); } catch (_) {}
   };
 }
 
@@ -287,6 +380,7 @@ function pushStateToContent() {
   if (boundTabId == null) return;
   chrome.tabs.sendMessage(boundTabId, {
     type: "bridge_state_sync",
+    isBound: true,
     wsConnected,
     bridging: Boolean(hubState.bridging),
     outboxPending: hubState.outbox_pending || 0,
@@ -313,9 +407,9 @@ async function handleServerFrame(frame) {
 
     case "inbound_ack":
       if (frame.detail === "stopped") {
-        await addLog("检测到 Gemini 停止命令，中枢已暂停桥接");
+        await addLog(`检测到 ${siteLabel(boundTabUrl)} 停止命令，中枢已暂停桥接`);
       } else if (frame.detail === "queued") {
-        await addLog(`Gemini 回复已入中枢队列 (id=${frame.id})`);
+        await addLog(`${siteLabel(boundTabUrl)} 回复已入中枢队列 (id=${frame.id})`);
       }
       break;
 
@@ -324,6 +418,24 @@ async function handleServerFrame(frame) {
         await handleDispatchOutbound(frame.message);
       }
       break;
+
+    case "cancel_outbound": {
+      const cid = (frame.id || "").trim();
+      if (cid) {
+        cancelledOutboundIds.add(cid);
+        if (cancelledOutboundIds.size > 100) {
+          const first = cancelledOutboundIds.values().next().value;
+          if (first) cancelledOutboundIds.delete(first);
+        }
+      } else {
+        cancelAllEpoch++;
+      }
+      if (boundTabId != null) {
+        chrome.tabs.sendMessage(boundTabId, { type: "cancel_outbound", id: cid }).catch(() => {});
+      }
+      await addLog(cid ? `已通知页面中止发送 (id=${cid})` : "已通知页面中止当前在途发送");
+      break;
+    }
   }
 }
 
@@ -343,15 +455,26 @@ async function handleDispatchOutbound(msg) {
     return;
   }
   dispatchInProgress = true;
+  const myEpoch = cancelAllEpoch;
+  const isCancelled = () => myEpoch !== cancelAllEpoch || cancelledOutboundIds.has(msg.id);
   let ackPayload = null;
   let logText = "";
+  const finishDispatch = async () => {
+    dispatchInProgress = false;
+    if (ackPayload) sendWS(ackPayload);
+    if (logText) await addLog(logText);
+  };
   try {
-    if (boundTabId == null) {
-      await autoFindGeminiTab();
+    if (isCancelled()) {
+      logText = `发送前已被中枢取消 (id=${msg.id})`;
+      return;
     }
     if (boundTabId == null) {
-      ackPayload = { type: "outbound_ack", id: msg.id, ok: false, error: "浏览器未打开或未绑定 Gemini 标签页" };
-      logText = `发往 Gemini 失败 (${msg.id}): 无绑定标签页`;
+      await autoFindWebAITab();
+    }
+    if (boundTabId == null) {
+      ackPayload = { type: "outbound_ack", id: msg.id, ok: false, error: "浏览器未打开或未绑定 WebAI (Gemini/ChatGPT) 标签页" };
+      logText = `发往 WebAI 失败 (${msg.id}): 无绑定标签页`;
       return;
     }
 
@@ -381,7 +504,7 @@ async function handleDispatchOutbound(msg) {
     // Fetch attachments in Service Worker to avoid page Mixed-Content / PNA restrictions.
     const downloadedFiles = [];
     for (const name of msg.files || []) {
-      const fileUrl = `${BRIDGE_HTTP}/bridge/file?id=${encodeURIComponent(msg.id)}&name=${encodeURIComponent(name)}`;
+      const fileUrl = `${getBridgeHttp()}/bridge/file?id=${encodeURIComponent(msg.id)}&name=${encodeURIComponent(name)}`;
       const resp = await fetch(fileUrl);
       if (!resp.ok) {
         throw new Error(`附件下载失败 ${name}: HTTP ${resp.status}`);
@@ -392,34 +515,44 @@ async function handleDispatchOutbound(msg) {
       await addLog(`已拉取附件 ${name} (${buf.byteLength} B)`);
     }
 
+    if (isCancelled()) {
+      logText = `拉取附件后已被中枢取消 (id=${msg.id})`;
+      return;
+    }
+
     const res = await sendMessageWithInject(boundTabId, {
       type: "send_to_gemini",
       message: msg,
       files: downloadedFiles,
     });
 
-    if (res && res.ok) {
+    const site = siteLabel(boundTabUrl);
+    if (res && res.cancelled) {
+      logText = `已中止在途发送 (id=${msg.id})`;
+    } else if (res && res.ok) {
       ackPayload = { type: "outbound_ack", id: msg.id, ok: true };
-      logText = `已发送到 Gemini 并验证成功 (id=${msg.id})`;
+      logText = `已发送到 ${site} 并验证成功 (id=${msg.id})`;
     } else if (res && res.hold) {
       ackPayload = { type: "outbound_ack", id: msg.id, ok: false, hold: true, error: res.error || "等待切回锁定会话" };
       logText = `暂缓发送 (id=${msg.id}): ${res.error || "等待切回"}`;
     } else {
       const err = (res && res.error) || "content script 发送失败";
       ackPayload = { type: "outbound_ack", id: msg.id, ok: false, error: err, fatal: Boolean(res?.fatal) };
-      logText = `发送到 Gemini 失败 (id=${msg.id}): ${err}`;
+      logText = `发送到 ${site} 失败 (id=${msg.id}): ${err}`;
     }
   } catch (e) {
     const err = e?.message || String(e);
-    ackPayload = { type: "outbound_ack", id: msg.id, ok: false, error: err };
-    logText = `分发异常 (id=${msg.id}): ${err}`;
+    if (/message channel closed before a response was received|Receiving end does not exist/i.test(err)) {
+      ackPayload = { type: "outbound_ack", id: msg.id, ok: false, hold: true, error: "页面刷新或切换中，待加载完成后自动续发" };
+      logText = `页面刷新中断发送，已暂缓等待自动续发 (id=${msg.id})`;
+    } else {
+      ackPayload = { type: "outbound_ack", id: msg.id, ok: false, error: err };
+      logText = `分发异常 (id=${msg.id}): ${err}`;
+    }
   } finally {
-    // Release lock BEFORE sending ACK so immediate next dispatch_outbound over WS never races!
-    dispatchInProgress = false;
+    // Always release lock BEFORE sending ACK so early returns inside try never drop ACKs.
+    await finishDispatch();
   }
-
-  if (ackPayload) sendWS(ackPayload);
-  if (logText) await addLog(logText);
 }
 
 // ---------- Alarms & Tab Lifecycle ----------
@@ -436,7 +569,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     boundTabUrl = "";
     await chrome.storage.local.remove("boundTabId");
     await addLog(`绑定的标签页 tab=${tabId} 已关闭`);
-    await autoFindGeminiTab();
+    await autoFindWebAITab();
   }
 });
 
@@ -497,6 +630,21 @@ if (chrome.downloads && chrome.downloads.onCreated) {
     }
     const url = item.finalUrl || item.url || "";
     const rawName = (item.filename || "").split(/[\\/]/).pop() || downloadCapture.expectedName || "";
+    const normExt = (n) => {
+      const m = String(n || "").toLowerCase().match(/\.([a-z0-9]{1,8})$/);
+      if (!m) return "";
+      const e = m[1];
+      if (e === "jpeg") return "jpg";
+      if (e === "xls") return "xlsx";
+      if (e === "doc") return "docx";
+      if (e === "ppt") return "pptx";
+      return e;
+    };
+    const expExt = normExt(downloadCapture.expectedName);
+    const gotExt = normExt(rawName) || normExt((url.split("?")[0] || "").split("/").pop());
+    if (expExt && gotExt && expExt !== gotExt) {
+      return;
+    }
     try {
       chrome.downloads.cancel(item.id, () => {
         chrome.downloads.erase({ id: item.id }, () => {});
@@ -539,7 +687,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       downloadCapture = {
         active: true,
         expectedName: (req.expectedName || "").trim(),
-        expiresAt: Date.now() + 15000,
+        expiresAt: Date.now() + 45000,
         resolve: null,
         pending: null,
       };
@@ -566,7 +714,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
             downloadCapture.active = false;
           }
           resolve(null);
-        }, 9000);
+        }, 35000);
         const finish = (val) => {
           clearTimeout(t);
           resolve(val);
@@ -609,7 +757,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       pushStateToContent();
       const sent = sendWS({ type: "set_bridging", bridging: next, discard_pending: false });
       if (!sent) {
-        fetch(`${BRIDGE_HTTP}/api/set_bridging`, {
+        fetch(`${getBridgeHttp()}/api/set_bridging`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ bridging: next }),
@@ -643,6 +791,70 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       return;
     }
 
+    if (req.type === "wake_tab_for_images") {
+      const tabId = sender.tab?.id;
+      const windowId = sender.tab?.windowId;
+      if (!tabId || (boundTabId != null && tabId !== boundTabId)) {
+        sendResponse({ ok: false, ignored: "not bound tab" });
+        return;
+      }
+      if (wakingTabForImages) {
+        sendResponse({ ok: true, busy: true });
+        return;
+      }
+      wakingTabForImages = true;
+      let prevTabId = null;
+      try {
+        const [activeTab] = await chrome.tabs.query({ active: true, windowId });
+        if (activeTab && activeTab.id !== tabId) {
+          prevTabId = activeTab.id;
+          // Switch active tab within the same window (without stealing OS window focus)
+          // so ChatGPT's lazy gallery thumbnails mount and fetch their blob URLs.
+          await chrome.tabs.update(tabId, { active: true });
+          const startAt = Date.now();
+          const deadline = startAt + 12000;
+          let lastCount = Number(req.imgCount || 0);
+          let lastChangeAt = startAt;
+          let ready = false;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 400));
+            const st = await chrome.tabs.sendMessage(tabId, { type: "check_images_ready" }).catch(() => null);
+            if (!st || !st.ok) continue;
+            const curCount = Number(st.imgCount || 0);
+            if (curCount !== lastCount) {
+              lastCount = curCount;
+              lastChangeAt = Date.now();
+            }
+            const elapsed = Date.now() - startAt;
+            const quietMs = Date.now() - lastChangeAt;
+            if (!st.generating && !st.hasLoadingImg && elapsed >= 2000 && quietMs >= 1800) {
+              ready = true;
+              break;
+            }
+          }
+          // Let content.js read all hydrated image URLs and start blob fetches before switching back.
+          await chrome.tabs.sendMessage(tabId, { type: "flush_woken_reply" }).catch(() => null);
+          await new Promise((r) => setTimeout(r, 350));
+          await addLog(
+            ready
+              ? `多图后台唤醒完成 (共 ${lastCount} 张)，已切回原标签页`
+              : `多图后台唤醒超时 (当前 ${lastCount} 张)，已切回原标签页`
+          );
+        }
+        sendResponse({ ok: true, woke: prevTabId != null });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      } finally {
+        if (prevTabId != null) {
+          try {
+            await chrome.tabs.update(prevTabId, { active: true });
+          } catch (_) {}
+        }
+        wakingTabForImages = false;
+      }
+      return;
+    }
+
     if (req.type === "inbound_reply") {
       if (sender.tab?.id && boundTabId != null && sender.tab.id !== boundTabId) {
         sendResponse({ ok: false, ignored: "not bound tab" });
@@ -659,6 +871,8 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
         return;
       }
 
+      const site = siteLabel(pageUrl);
+      const sitePrefix = site.toLowerCase();
       // Download any remote generated images/files inside Service Worker (with browser cookies & host_permissions).
       const allFiles = Array.isArray(req.inline_files) ? [...req.inline_files] : [];
       const remoteUrls = Array.isArray(req.image_urls) ? req.image_urls : [];
@@ -668,7 +882,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
         try {
           const r = await fetch(u, { credentials: "include" });
           if (!r.ok) {
-            await addLog(`拉取 Gemini 图片失败 (HTTP ${r.status}): ${u.slice(0, 60)}`);
+            await addLog(`拉取 ${site} 图片失败 (HTTP ${r.status}): ${u.slice(0, 60)}`);
             continue;
           }
           const ct = r.headers.get("content-type") || "";
@@ -676,12 +890,12 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           const buf = await r.arrayBuffer();
           if (buf.byteLength > 0) {
             allFiles.push({
-              name: `gemini-image-${imgIdx++}.${ext}`,
+              name: `${sitePrefix}-image-${imgIdx++}.${ext}`,
               data_b64: await arrayBufferToBase64(buf),
             });
           }
         } catch (e) {
-          await addLog(`拉取 Gemini 图片异常: ${e?.message || e}`);
+          await addLog(`拉取 ${site} 图片异常: ${e?.message || e}`);
         }
       }
       let fileIdx = 1;
@@ -689,9 +903,12 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
         const u = fi?.url || "";
         if (!u) continue;
         try {
-          const r = await fetch(u, { credentials: "include" });
+          let r = await fetch(u, { credentials: "include" });
+          if (!r.ok && /oaiusercontent\.com/i.test(u)) {
+            r = await fetch(u, { credentials: "omit" });
+          }
           if (!r.ok) {
-            await addLog(`拉取 Gemini 附件失败 (HTTP ${r.status}): ${u.slice(0, 60)}`);
+            await addLog(`拉取 ${site} 附件失败 (HTTP ${r.status}): ${u.slice(0, 60)}`);
             continue;
           }
           const ct = (r.headers.get("content-type") || "").toLowerCase();
@@ -704,7 +921,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           } else if (mPlain) {
             cdName = mPlain[1].trim();
           }
-          const resolvedName = cdName || fi.name || `gemini-file-${fileIdx++}`;
+          const resolvedName = cdName || fi.name || `${sitePrefix}-file-${fileIdx++}`;
           const isExplicitHtml = /\.html?$/i.test(resolvedName);
           if (ct.includes("text/html") && !isExplicitHtml && !/attachment/i.test(cd) && !fi.explicitDownload) {
             continue;
@@ -717,14 +934,14 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
             });
           }
         } catch (e) {
-          await addLog(`拉取 Gemini 附件异常: ${e?.message || e}`);
+          await addLog(`拉取 ${site} 附件异常: ${e?.message || e}`);
         }
       }
 
       // When images/files are attached, upload via HTTP POST /bridge/inbox (keep large binaries off WS).
       if (allFiles.length > 0) {
         try {
-          const r = await fetch(`${BRIDGE_HTTP}/bridge/inbox`, {
+          const r = await fetch(`${getBridgeHttp()}/bridge/inbox`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -738,7 +955,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
             }),
           });
           const d = await r.json();
-          if (d.id) await addLog(`已转发 Gemini 回复+附件 (${allFiles.length}个, id=${d.id})`);
+          if (d.id) await addLog(`已转发 ${site} 回复+附件 (${allFiles.length}个, id=${d.id})`);
           sendResponse({ ok: Boolean(d.ok), id: d.id, files: allFiles.length });
         } catch (e) {
           sendResponse({ ok: false, error: e.message });
@@ -758,7 +975,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       if (!sent) {
         // Fallback HTTP POST if WS momentarily reconnecting.
         try {
-          const r = await fetch(`${BRIDGE_HTTP}/bridge/inbox`, {
+          const r = await fetch(`${getBridgeHttp()}/bridge/inbox`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -794,12 +1011,32 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
         clientId,
         boundTabId,
         boundTabUrl,
+        siteName: siteLabel(boundTabUrl),
+        bridgeHttpBase: getBridgeHttp(),
         currentSessionId: extractSessionId(boundTabUrl),
         lockedSessionId,
         browser: detectBrowser(),
         hubState,
         logs,
       });
+      return;
+    }
+
+    if (req.type === "popup_set_bridge_url") {
+      const next = normalizeBridgeHttp(req.url);
+      bridgeHttpBase = next;
+      await chrome.storage.local.set({ bridgeHttpBase: next });
+      await addLog(`中枢地址已更新 -> ${next}`);
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectDelayMs = 1000;
+      try { ws?.close(); } catch (_) {}
+      ws = null;
+      wsConnected = false;
+      connectWS();
+      sendResponse({ ok: true, bridgeHttpBase: next });
       return;
     }
 
@@ -813,7 +1050,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       }
       const sent = sendWS({ type: "set_locked_session", session_id: sid });
       if (!sent) {
-        fetch(`${BRIDGE_HTTP}/api/lock_session`, {
+        fetch(`${getBridgeHttp()}/api/lock_session`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session_id: sid }),
@@ -826,8 +1063,8 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
 
     if (req.type === "popup_bind_current") {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab || !tab.url || !tab.url.startsWith("https://gemini.google.com/")) {
-        sendResponse({ ok: false, error: "当前标签页不是 gemini.google.com" });
+      if (!tab || !tab.url || !isSupportedWebAIUrl(tab.url)) {
+        sendResponse({ ok: false, error: "当前标签页不是已支持的 WebAI 站点（gemini.google.com / chatgpt.com）" });
         return;
       }
       await bindTab(tab.id, tab.url, true);
@@ -867,7 +1104,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
 
     if (req.type === "popup_manual_forward") {
       if (boundTabId == null) {
-        sendResponse({ ok: false, error: "请先绑定一个 Gemini 标签页" });
+        sendResponse({ ok: false, error: "请先绑定一个 Gemini 或 ChatGPT 标签页" });
         return;
       }
       const res = await sendMessageWithInject(boundTabId, { type: "manual_forward_latest" });

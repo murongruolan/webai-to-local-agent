@@ -11,7 +11,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 
 	"webAi-bridge/internal/platform"
@@ -20,6 +19,7 @@ import (
 type setupView struct {
 	ui *DesktopUI
 
+	// DoubaoWork tab
 	cdpStatusTxt  *canvas.Text
 	exeEntry      *widget.Entry
 	exeStatusTxt  *canvas.Text
@@ -27,6 +27,13 @@ type setupView struct {
 	udStatusTxt   *canvas.Text
 	portEntry     *widget.Entry
 	dataRootEntry *widget.Entry
+
+	// Trae CN tab
+	traeCDPStatusTxt  *canvas.Text
+	traeExeEntry      *widget.Entry
+	traeExeStatusTxt  *canvas.Text
+	traePortEntry     *widget.Entry
+	traeSwitchRadio   *widget.RadioGroup
 }
 
 func newSetupView(ui *DesktopUI) fyne.CanvasObject {
@@ -74,17 +81,16 @@ func newSetupView(ui *DesktopUI) fyne.CanvasObject {
 	})
 
 	browseExeBtn := widget.NewButton("浏览", func() {
-		fd := dialog.NewFileOpen(func(rc fyne.URIReadCloser, err error) {
-			if err != nil || rc == nil {
+		go func() {
+			paths, err := platform.PickOpenFiles("选择 DoubaoWork.exe", []string{"可执行文件 (*.exe)", "*.exe", "所有文件 (*.*)", "*.*"}, false)
+			if err != nil || len(paths) == 0 {
 				return
 			}
-			_ = rc.Close()
-			v.exeEntry.SetText(rc.URI().Path())
-			v.saveConfigQuiet()
-		}, ui.win)
-		fd.Resize(fyne.NewSize(760, 500))
-		fd.SetFilter(storage.NewExtensionFileFilter([]string{".exe"}))
-		fd.Show()
+			fyne.Do(func() {
+				v.exeEntry.SetText(paths[0])
+				v.saveConfigQuiet()
+			})
+		}()
 	})
 
 	browseUDBtn := widget.NewButton("浏览", func() {
@@ -159,14 +165,129 @@ func newSetupView(ui *DesktopUI) fyne.CanvasObject {
 		container.NewHBox(launchBtn, shortcutBtn, saveBtn),
 	))
 
+	// ---------- Trae CN Tab ----------
+	detTraeExe := platform.DetectTraePaths()
+	if st.TraeExePath != "" {
+		detTraeExe = st.TraeExePath
+	}
+	traePort := st.TraeCDPPort
+	if traePort <= 0 {
+		traePort = 9224
+	}
+	v.traeCDPStatusTxt = coloredText("CDP 检测中", colText2, 12, true)
+	v.traeExeStatusTxt = coloredText("-", colText2, 11.5, false)
+
+	v.traeExeEntry = widget.NewEntry()
+	v.traeExeEntry.SetText(detTraeExe)
+	v.traeExeEntry.OnChanged = func(string) { v.refreshStatuses() }
+
+	v.traePortEntry = widget.NewEntry()
+	v.traePortEntry.SetText(strconv.Itoa(traePort))
+
+	detectTraeBtn := widget.NewButton("自动探测", func() {
+		v.traeExeEntry.SetText(platform.DetectTraePaths())
+		v.saveTraeConfigQuiet()
+		v.refreshStatuses()
+	})
+
+	browseTraeBtn := widget.NewButton("浏览", func() {
+		go func() {
+			paths, err := platform.PickOpenFiles("选择 Trae CN.exe", []string{"可执行文件 (*.exe)", "*.exe", "所有文件 (*.*)", "*.*"}, false)
+			if err != nil || len(paths) == 0 {
+				return
+			}
+			fyne.Do(func() {
+				v.traeExeEntry.SetText(paths[0])
+				v.saveTraeConfigQuiet()
+			})
+		}()
+	})
+
+	saveTraeBtn := widget.NewButton("保存配置", func() {
+		v.saveTraeConfigQuiet()
+		dialog.ShowInformation("已保存", "Trae CN 路径与端口配置已持久化到 state.json。", ui.win)
+	})
+
+	launchTraeBtn := widget.NewButton("启动 Trae CN (CDP)", func() {
+		v.saveTraeConfigQuiet()
+		p := v.parsedTraePort()
+		if err := platform.LaunchTraeCDP(v.traeExeEntry.Text, p); err != nil {
+			dialog.ShowError(err, ui.win)
+			v.refreshStatuses()
+			return
+		}
+		ui.logger.Logf("launched Trae CN with CDP port %d", p)
+		v.refreshStatuses()
+		dialog.ShowInformation("已启动", fmt.Sprintf("Trae CN 已带调试端口 %d 启动（请先关闭未带调试端口的旧实例）。", p), ui.win)
+	})
+	launchTraeBtn.Importance = widget.HighImportance
+
+	shortcutTraeBtn := widget.NewButton("生成桌面快捷方式", func() {
+		v.saveTraeConfigQuiet()
+		lnk, err := platform.CreateTraeShortcut(v.traeExeEntry.Text, v.parsedTraePort())
+		if err != nil {
+			dialog.ShowError(err, ui.win)
+			return
+		}
+		dialog.ShowInformation("已生成", "桌面快捷方式已创建：\n"+lnk, ui.win)
+	})
+
+	const (
+		traeModeHold       = "待发送（默认，不抢窗口）"
+		traeModeAutoSwitch = "自动瞬切发送并切回原会话"
+	)
+	v.traeSwitchRadio = widget.NewRadioGroup([]string{traeModeHold, traeModeAutoSwitch}, func(sel string) {
+		enabled := sel == traeModeAutoSwitch
+		if ui.store.State().TraeAutoSwitch == enabled {
+			return
+		}
+		ui.store.SetTraeAutoSwitch(enabled)
+		if enabled {
+			ui.logger.Logf("Trae CN 锁定会话策略已切换 -> 自动瞬切发送并切回原会话")
+		} else {
+			ui.logger.Logf("Trae CN 锁定会话策略已切换 -> 待发送（切回锁定会话后自动发送）")
+		}
+		ui.hub.BroadcastState()
+		if enabled {
+			ui.hub.TriggerInbound()
+		}
+	})
+	v.traeSwitchRadio.Horizontal = true
+	if st.TraeAutoSwitch {
+		v.traeSwitchRadio.SetSelected(traeModeAutoSwitch)
+	} else {
+		v.traeSwitchRadio.SetSelected(traeModeHold)
+	}
+
+	traeNote := widget.NewLabel("说明：Trae CN 无需创建 Junction 目录联接，直接以 --remote-debugging-port 启动即可连接 SOLO 模式（若已打开旧版普通窗口，需先完全退出后再用此按钮启动）。锁定会话后，后台仍会自动抓取锁定会话的文字/附件/问题选择器上行；切走期间的下行消息按上方策略处理（瞬切模式会自动避开你在其他会话输入的未发草稿）。")
+	traeNote.Wrapping = fyne.TextWrapWord
+
+	traeTabBody := makeCard(colCardBg, colBorder, container.NewVBox(
+		container.NewBorder(nil, nil, v.traeCDPStatusTxt, detectTraeBtn),
+		container.NewBorder(nil, nil, widget.NewLabel("Trae CN.exe"), v.traeExeStatusTxt),
+		container.NewBorder(nil, nil, nil, browseTraeBtn, v.traeExeEntry),
+		container.NewGridWithColumns(2,
+			container.NewVBox(widget.NewLabel("CDP 端口（默认 9224，与豆包 9223 互不冲突）"), v.traePortEntry),
+			container.NewVBox(widget.NewLabel("支持模式"), widget.NewLabel("SOLO 独立窗口（solo-lite）")),
+		),
+		container.NewVBox(
+			widget.NewLabel("锁定会话未在前台时（下行发送策略）"),
+			v.traeSwitchRadio,
+		),
+		traeNote,
+		container.NewHBox(launchTraeBtn, shortcutTraeBtn, saveTraeBtn),
+	))
+
 	moreTabBody := makeCard(colCardBg, colBorder, container.NewVBox(
 		coloredText("后续接入预留", colText2, 13, true),
+		widget.NewLabel("Trae CN IDE 完整编辑器模式 · 后续扩展"),
 		widget.NewLabel("WorkBuddy (Electron CDP) · 待接入"),
 		widget.NewLabel("Codex CLI · 待接入"),
 	))
 
 	tabs := container.NewAppTabs(
 		container.NewTabItem("豆包工作版", container.NewVScroll(doubaoTabBody)),
+		container.NewTabItem("Trae CN", container.NewVScroll(traeTabBody)),
 		container.NewTabItem("更多接入", container.NewVScroll(moreTabBody)),
 	)
 
@@ -191,8 +312,20 @@ func (v *setupView) parsedPort() int {
 	return p
 }
 
+func (v *setupView) parsedTraePort() int {
+	p, err := strconv.Atoi(strings.TrimSpace(v.traePortEntry.Text))
+	if err != nil || p <= 0 || p > 65535 {
+		return 9224
+	}
+	return p
+}
+
 func (v *setupView) saveConfigQuiet() {
 	v.ui.store.SetDoubaoEnv(v.exeEntry.Text, v.udEntry.Text, v.autoBridgeDir(), v.parsedPort())
+}
+
+func (v *setupView) saveTraeConfigQuiet() {
+	v.ui.store.SetTraeEnv(v.traeExeEntry.Text, v.parsedTraePort())
 }
 
 func (v *setupView) refreshStatuses() {
@@ -225,4 +358,24 @@ func (v *setupView) refreshStatuses() {
 		v.cdpStatusTxt.Color = colAmber
 	}
 	v.cdpStatusTxt.Refresh()
+
+	traeExe := strings.TrimSpace(v.traeExeEntry.Text)
+	if fi, err := os.Stat(traeExe); err == nil && !fi.IsDir() {
+		v.traeExeStatusTxt.Text = "✓ 存在"
+		v.traeExeStatusTxt.Color = colGreen
+	} else {
+		v.traeExeStatusTxt.Text = "✗ 未找到"
+		v.traeExeStatusTxt.Color = colRed
+	}
+	v.traeExeStatusTxt.Refresh()
+
+	tp := v.parsedTraePort()
+	if platform.IsPortListening(fmt.Sprintf("127.0.0.1:%d", tp)) {
+		v.traeCDPStatusTxt.Text = fmt.Sprintf("● CDP :%d 在线", tp)
+		v.traeCDPStatusTxt.Color = colGreen
+	} else {
+		v.traeCDPStatusTxt.Text = fmt.Sprintf("○ CDP :%d 未启动", tp)
+		v.traeCDPStatusTxt.Color = colAmber
+	}
+	v.traeCDPStatusTxt.Refresh()
 }

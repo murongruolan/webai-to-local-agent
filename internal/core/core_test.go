@@ -1057,3 +1057,133 @@ func TestSecurityAutoStopShortAndKeywords(t *testing.T) {
 		t.Fatalf("expected OR mode to trip on 2 consecutive keyword matches even when >150 chars")
 	}
 }
+
+func TestSendLocalToAgentDispatchesDirectly(t *testing.T) {
+	dir, _, store, hub := newTestEnv(t)
+	defer store.Close()
+
+	mock := &mockActiveAdapter{hub: hub}
+	hub.RegisterAdapter(mock)
+	hub.Start()
+	defer hub.Stop()
+
+	if _, err := hub.SetActiveTarget("mock_agent"); err != nil {
+		t.Fatalf("SetActiveTarget failed: %v", err)
+	}
+	// Even with bridging paused, manual local-agent testing must still dispatch!
+	store.SetBridging(false)
+	sample := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(sample, []byte("hello local agent"), 0o644); err != nil {
+		t.Fatalf("write sample failed: %v", err)
+	}
+
+	m, err := hub.SendLocalToAgent("请直接本地测试", []string{sample})
+	if err != nil {
+		t.Fatalf("SendLocalToAgent failed: %v", err)
+	}
+	if m.Direction != DirInbound || m.Source != "desktop-workbench" || len(m.Files) != 1 || m.Files[0] != "sample.txt" {
+		t.Fatalf("unexpected manual inbound msg: %+v", m)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mock.mu.Lock()
+		n := len(mock.dispatched)
+		mock.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.dispatched) != 1 || mock.dispatched[0] != "请直接本地测试" {
+		t.Fatalf("expected manual message dispatched to mock_agent, got %+v", mock.dispatched)
+	}
+}
+
+type holdableMockAdapter struct {
+	mu         sync.Mutex
+	hold       bool
+	dispatched []string
+}
+
+func (a *holdableMockAdapter) Name() string { return "hold_agent" }
+func (a *holdableMockAdapter) Mode() string { return "active_push" }
+func (a *holdableMockAdapter) Dispatch(ctx context.Context, msg *Message) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.hold {
+		return fmt.Errorf("%w: waiting locked session", ErrAdapterHold)
+	}
+	a.dispatched = append(a.dispatched, msg.Text)
+	return nil
+}
+
+func TestInboundAdapterHoldPreservesQueueAndDispatchesOnResume(t *testing.T) {
+	_, _, store, hub := newTestEnv(t)
+	defer store.Close()
+
+	// Verify TraeAutoSwitch defaults to false and persists cleanly.
+	if store.State().TraeAutoSwitch {
+		t.Fatalf("expected TraeAutoSwitch default false")
+	}
+	store.SetTraeAutoSwitch(true)
+	if !store.State().TraeAutoSwitch {
+		t.Fatalf("expected TraeAutoSwitch=true after setter")
+	}
+	store.SetTraeAutoSwitch(false)
+
+	mock := &holdableMockAdapter{hold: true}
+	hub.RegisterAdapter(mock)
+	if _, err := hub.SetActiveTarget("hold_agent"); err != nil {
+		t.Fatalf("SetActiveTarget failed: %v", err)
+	}
+
+	m, _, _ := hub.HandleInbound("extension:ext-1", "Q1: 1\nQ2: 2", 1, nil, "", "hold-key-1", nil)
+	if m == nil {
+		t.Fatalf("expected inbound message queued")
+	}
+
+	// Simulate repeated dispatch attempts while held (> MaxSendAttempts) -> must NEVER dead-letter!
+	for i := 0; i < MaxSendAttempts+2; i++ {
+		hub.dispatchPendingInbound()
+	}
+	list := store.ListInbound()
+	if len(list) != 1 || list[0].Status != StatusQueued || list[0].Attempts != 0 {
+		t.Fatalf("held inbound message must stay queued with 0 attempts, got %+v", list)
+	}
+
+	// Release hold and trigger -> dispatches immediately and marks acked.
+	mock.mu.Lock()
+	mock.hold = false
+	mock.mu.Unlock()
+	hub.dispatchPendingInbound()
+
+	list = store.ListInbound()
+	if len(list) != 1 || list[0].Status != StatusAcked {
+		t.Fatalf("expected inbound message acked after hold released, got %+v", list)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.dispatched) != 1 || mock.dispatched[0] != "Q1: 1\nQ2: 2" {
+		t.Fatalf("unexpected dispatched list: %+v", mock.dispatched)
+	}
+}
+
+func TestExtractSessionIDMultiWebAI(t *testing.T) {
+	cases := map[string]string{
+		"https://gemini.google.com/app/c561109c8028f24a":                                    "c561109c8028f24a",
+		"https://gemini.google.com/u/1/app/abc123def456":                                    "abc123def456",
+		"https://gemini.google.com/gem/my-gem/99887766":                                     "99887766",
+		"https://chatgpt.com/c/67b2f8c1-1234-8000-abcd-1234567890ef":                        "67b2f8c1-1234-8000-abcd-1234567890ef",
+		"https://chatgpt.com/g/g-p-67a1b2c3-proj/c/67b2f8c1-1234-8000-abcd-1234567890ef":    "67b2f8c1-1234-8000-abcd-1234567890ef",
+		"https://chat.openai.com/c/11112222-3333-4444-5555-666677778888":                    "11112222-3333-4444-5555-666677778888",
+		"https://chatgpt.com/":                                                              "",
+	}
+	for raw, want := range cases {
+		if got := extractSessionID(raw); got != want {
+			t.Fatalf("extractSessionID(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

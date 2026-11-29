@@ -209,6 +209,9 @@ func newOverviewView(ui *DesktopUI) fyne.CanvasObject {
 	v.clearOutBtn = widget.NewButton("清空出栈 (0条)", func() {
 		n := ui.store.DiscardPendingOutbound("")
 		ui.logger.Logf("outbox discard-pending cleared=%d (desktop)", n)
+		if n > 0 {
+			ui.hub.CancelOutbound("")
+		}
 		ui.hub.BroadcastState()
 		ui.hub.BroadcastQueueUpdate()
 	})
@@ -469,8 +472,12 @@ func (v *overviewView) refresh(st core.BridgeState, sessions []core.ExtensionSes
 		sidLbl := widget.NewLabel("会话ID：" + sidVal)
 		sidLbl.Truncation = fyne.TextTruncateEllipsis
 
-		detailLbl := widget.NewLabel("会话详情：" + detailVal)
-		detailLbl.Truncation = fyne.TextTruncateEllipsis
+		detailClean := sanitizeFyneText(detailVal)
+		if r := []rune(detailClean); len(r) > 28 {
+			detailClean = string(r[:28]) + "…"
+		}
+		detailLbl := widget.NewLabel("会话详情：" + detailClean)
+		detailLbl.Truncation = fyne.TextTruncateOff
 
 		var btns []fyne.CanvasObject
 		if isCur && ad.Mode == "active_push" {

@@ -6,6 +6,11 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { width: 356px; background: #14171e; color: #eceff4; font: 12.5px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif; padding: 13px; }
   .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .head-right { display: flex; align-items: center; gap: 6px; }
+  .icon-btn { width: 24px; height: 24px; padding: 0; border-radius: 6px; font-size: 13px; line-height: 22px; background: #1b202c; color: #9ba5b7; border: 1px solid #2a3140; }
+  .icon-btn:hover { background: #2b3245; color: #eceff4; }
+  .adv-box { display: none; background: #1b202c; border: 1px solid #2a3140; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; flex-direction: column; gap: 6px; }
+  .adv-box.open { display: flex; }
   .title { font-weight: 600; font-size: 13.5px; }
   .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #262932; color: #9ba5b7; }
   .pill.on { background: rgba(52,211,153,.15); color: #34d399; }
@@ -35,7 +40,23 @@
 <body>
   <div class="head">
     <span class="title">WebAI 桥接扩展</span>
-    <span id="ws-pill" class="pill">未连接</span>
+    <div class="head-right">
+      <span id="ws-pill" class="pill">未连接</span>
+      <button id="btn-adv" class="icon-btn" title="中枢地址设置">⚙</button>
+    </div>
+  </div>
+
+  <div id="adv-box" class="adv-box">
+    <div class="lock-meta">
+      <span>中枢地址</span>
+      <b id="cur-hub">http://127.0.0.1:8765</b>
+    </div>
+    <input type="text" id="hub-input" placeholder="http://127.0.0.1:8765">
+    <div class="row3">
+      <button id="btn-hub-ip">127.0.0.1</button>
+      <button id="btn-hub-local">localhost</button>
+      <button id="btn-hub-save" class="primary">保存重连</button>
+    </div>
   </div>
 
   <div class="grid">
