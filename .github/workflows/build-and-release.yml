@@ -105,7 +105,7 @@ jobs:
           if ($tagMsg) {
             $body = $tagMsg
           } else {
-            $body = "WebAi_to_LocalAgent $tag`n`n下载 ``webAi-bridge.exe`` 直接运行；浏览器扩展解压 ``extension-mv3.zip`` 并在 Chrome / Edge 扩展管理页加载即可。"
+            $body = "webai-to-local-agent $tag`n`n下载 ``webAi-bridge.exe`` 直接运行；浏览器扩展解压 ``extension-mv3.zip`` 并在 Chrome / Edge 扩展管理页加载即可。"
           }
           $prev = (git describe --tags --abbrev=0 "$tag^" 2>$null)
           if ($LASTEXITCODE -eq 0 -and $prev) {
@@ -116,6 +116,6 @@ jobs:
             }
           }
           $body | Set-Content release-notes.md -Encoding utf8
-          gh release create $tag --title "WebAi_to_LocalAgent $tag" --notes-file release-notes.md `
+          gh release create $tag --title "webai-to-local-agent $tag" --notes-file release-notes.md `
             dist/webAi-bridge.exe dist/extension-mv3.zip dist/SHA256SUMS.txt
           Write-Host "已发布 Release：$tag"
